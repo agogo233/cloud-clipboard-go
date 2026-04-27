@@ -341,19 +341,19 @@ func (s *ClipboardServer) setupRoutes() {
 	mux.HandleFunc(prefix+"/rooms", s.handleRooms)
 	mux.HandleFunc(prefix+"/file/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
-			s.rateLimitMiddleware(s.handle_file)(w, r)
+			s.handle_file(w, r)
 		} else {
-			s.rateLimitMiddleware(s.authMiddleware(s.handle_file))(w, r)
+			s.authMiddleware(s.handle_file)(w, r)
 		}
 	})
-	mux.HandleFunc(prefix+"/text", s.rateLimitMiddleware(s.authMiddleware(s.handle_text)))
-	mux.HandleFunc(prefix+"/upload", s.rateLimitMiddleware(s.authMiddleware(s.handle_upload)))
-	mux.HandleFunc(prefix+"/upload/chunk", s.rateLimitMiddleware(s.authMiddleware(s.handle_upload)))
-	mux.HandleFunc(prefix+"/upload/chunk/", s.rateLimitMiddleware(s.authMiddleware(s.handle_chunk)))
-	mux.HandleFunc(prefix+"/upload/finish/", s.rateLimitMiddleware(s.authMiddleware(s.handle_finish)))
-	mux.HandleFunc(prefix+"/revoke/", s.rateLimitMiddleware(s.authMiddleware(s.handle_revoke)))
-	mux.HandleFunc(prefix+"/revoke/all", s.rateLimitMiddleware(s.authMiddleware(s.handleClearAll)))
-	mux.HandleFunc(prefix+"/content/", s.rateLimitMiddleware(s.authMiddleware(s.handleContent)))
+	mux.HandleFunc(prefix+"/text", s.authMiddleware(s.handle_text))
+	mux.HandleFunc(prefix+"/upload", s.authMiddleware(s.handle_upload))
+	mux.HandleFunc(prefix+"/upload/chunk", s.authMiddleware(s.handle_upload))
+	mux.HandleFunc(prefix+"/upload/chunk/", s.authMiddleware(s.handle_chunk))
+	mux.HandleFunc(prefix+"/upload/finish/", s.authMiddleware(s.handle_finish))
+	mux.HandleFunc(prefix+"/revoke/", s.authMiddleware(s.handle_revoke))
+	mux.HandleFunc(prefix+"/revoke/all", s.authMiddleware(s.handleClearAll))
+	mux.HandleFunc(prefix+"/content/", s.authMiddleware(s.handleContent))
 
 	s.httpServer = &http.Server{
 		Handler:      mux,

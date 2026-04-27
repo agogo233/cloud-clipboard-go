@@ -111,8 +111,8 @@ func (m *PostList) Remove(index int) {
 
 // find item index which m.Data[index].Data.ID() == msgId
 func (m *PostList) FindId(msgId int) int {
-	// m.Lock()
-	// defer m.Unlock()
+	m.Lock()
+	defer m.Unlock()
 	for i, msg := range m.List {
 		if msg.Data.ID() == msgId {
 			return i

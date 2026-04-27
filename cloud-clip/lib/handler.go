@@ -675,17 +675,17 @@ func (s *ClipboardServer) handle_chunk(w http.ResponseWriter, r *http.Request) {
 
 	s.logger.Printf("处理分块上传请求, UUID: %s, 来自: %s", uuid, get_remote_ip(r))
 
+	// 先验证 uuid 存在性（快速检查，不持有锁太久）
 	s.runMutex.Lock()
-	fileInfo, ok := s.uploadFileMap[uuid]
+	_, ok := s.uploadFileMap[uuid]
 	s.runMutex.Unlock()
-
 	if !ok {
 		s.logger.Printf("错误: 无效的 UUID: %s", uuid)
-		http.Error(w, "无效的 UUID", http.StatusBadRequest)
+		http.Error(w, "无效的 UUID", http.StatusNotFound)
 		return
 	}
 
-	// 读取请求体中的数据
+	// 读取请求体中的数据（在锁外，避免阻塞）
 	data, err := io.ReadAll(r.Body)
 	if err != nil {
 		s.logger.Printf("错误: 读取分块数据失败: %v", err)
@@ -694,20 +694,33 @@ func (s *ClipboardServer) handle_chunk(w http.ResponseWriter, r *http.Request) {
 	}
 	defer r.Body.Close()
 
-	// 更新文件大小
-	newSize := fileInfo.Size + int64(len(data))
-	s.logger.Printf("上传分块数据大小: %d, 累计大小: %d", len(data), newSize)
-
-	// 检查文件大小是否超过限制
-	if s.config.File.Limit > 0 && newSize > int64(s.config.File.Limit) {
-		s.logger.Printf("错误: 文件大小已超过限制 (%d > %d)", newSize, s.config.File.Limit)
-		http.Error(w, fmt.Sprintf("文件大小已超过限制 (最大 %d 字节)", s.config.File.Limit), http.StatusRequestEntityTooLarge)
+	// 原子操作：在锁内读取、检查并更新文件大小
+	s.runMutex.Lock()
+	fileInfo, ok := s.uploadFileMap[uuid]
+	if !ok {
+		s.runMutex.Unlock()
+		s.logger.Printf("错误: 上传会话已失效: %s", uuid)
+		http.Error(w, "无效的上传会话", http.StatusNotFound)
 		return
 	}
 
-	// 更新文件信息
+	newSize := fileInfo.Size + int64(len(data))
+	s.logger.Printf("上传分块数据大小: %d, 累计大小: %d", len(data), newSize)
+
+	// 检查文件大小是否超过限制（原子操作）
+	if s.config.File.Limit > 0 && newSize > int64(s.config.File.Limit) {
+		s.runMutex.Unlock()
+		s.logger.Printf("错误: 文件大小已超过限制 (%d > %d, 文件: %s)", 
+			newSize, s.config.File.Limit, fileInfo.Name)
+		http.Error(w, 
+			fmt.Sprintf("文件大小已超过限制 (最大 %d 字节, 当前: %d 字节)", 
+				s.config.File.Limit, fileInfo.Size), 
+			http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	// 更新文件大小
 	fileInfo.Size = newSize
-	s.runMutex.Lock()
 	s.uploadFileMap[uuid] = fileInfo
 	s.runMutex.Unlock()
 

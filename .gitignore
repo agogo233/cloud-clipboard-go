@@ -17,3 +17,6 @@ cloudflare/node_modules
 *.keystore
 clipboard-monitor
 clipboard-monitor/src-tauri/target/
+cloud-clip/cloud-clip
+AGENTS.md
+AGENTS.md

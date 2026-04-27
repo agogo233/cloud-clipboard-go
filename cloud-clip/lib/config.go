@@ -13,29 +13,30 @@ import (
 
 type Config struct {
 	Server struct {
-		Host        interface{} `json:"host"`        //done
-		Port        int         `json:"port"`        //done
-		Prefix      string      `json:"prefix"`      //done
-		History     int         `json:"history"`     //done
-		HistoryFile string      `json:"historyFile"` // 添加历史文件路径
-		StorageDir  string      `json:"storageDir"`  // 添加存储目录路径
-		// Auth    string `json:"auth"`
-		Auth     interface{}       `json:"auth"` //done
-		RoomAuth map[string]string `json:"roomAuth"`
-		Cert     string            `json:"cert"`
-		Key      string            `json:"key"`
-
-		// 添加房间相关配置
-		RoomList    bool `json:"roomList"`    // 是否启用房间列表功能
-		RoomCleanup int  `json:"roomCleanup"` // 房间清理间隔（秒）
+		Host              interface{}       `json:"host"`
+		Port              int               `json:"port"`
+		Prefix            string            `json:"prefix"`
+		History           int               `json:"history"`
+		HistoryFile       string            `json:"historyFile"`
+		StorageDir        string            `json:"storageDir"`
+		Auth              interface{}       `json:"auth"`
+		RoomAuth          map[string]string `json:"roomAuth"`
+		Cert              string            `json:"cert"`
+		Key               string            `json:"key"`
+		RoomList          bool              `json:"roomList"`
+		RoomCleanup       int               `json:"roomCleanup"`
+		CORSAllowedOrigins []string         `json:"corsAllowedOrigins"`
+		RateLimit         int               `json:"rateLimit"`
+		RateLimitBurst    int               `json:"rateLimitBurst"`
 	} `json:"server"`
 	Text struct {
 		Limit int `json:"limit"` //done
 	} `json:"text"`
 	File struct {
-		Expire int `json:"expire"` //done
-		Chunk  int `json:"chunk"`  //done, but no limit
-		Limit  int `json:"limit"`  //done
+		Expire         int `json:"expire"` //done
+		Chunk          int `json:"chunk"`  //done, but no limit
+		Limit          int `json:"limit"`  //done
+		CleanupInterval int `json:"cleanupInterval"` //done
 	} `json:"file"`
 }
 
@@ -87,31 +88,37 @@ func defaultConfig() *Config {
 
 	return &Config{
 		Server: struct {
-			Host        interface{}       `json:"host"`
-			Port        int               `json:"port"`
-			Prefix      string            `json:"prefix"`
-			History     int               `json:"history"`
-			HistoryFile string            `json:"historyFile"`
-			StorageDir  string            `json:"storageDir"`
-			Auth        interface{}       `json:"auth"`
-			RoomAuth    map[string]string `json:"roomAuth"`
-			Cert        string            `json:"cert"`
-			Key         string            `json:"key"`
-			RoomList    bool              `json:"roomList"`
-			RoomCleanup int               `json:"roomCleanup"`
+			Host              interface{}       `json:"host"`
+			Port              int               `json:"port"`
+			Prefix            string            `json:"prefix"`
+			History           int               `json:"history"`
+			HistoryFile       string            `json:"historyFile"`
+			StorageDir        string            `json:"storageDir"`
+			Auth              interface{}       `json:"auth"`
+			RoomAuth          map[string]string `json:"roomAuth"`
+			Cert              string            `json:"cert"`
+			Key               string            `json:"key"`
+			RoomList          bool              `json:"roomList"`
+			RoomCleanup       int               `json:"roomCleanup"`
+			CORSAllowedOrigins []string         `json:"corsAllowedOrigins"`
+			RateLimit         int               `json:"rateLimit"`
+			RateLimitBurst    int               `json:"rateLimitBurst"`
 		}{
-			Host:        []string{"0.0.0.0"},
-			Port:        9501,
-			Prefix:      "",
-			History:     100,
-			HistoryFile: historyFile,
-			StorageDir:  storageDir,
-			Auth:        false,
-			RoomAuth:    map[string]string{},
-			Cert:        "",
-			Key:         "",
-			RoomList:    false, // 默认关闭房间列表功能
-			RoomCleanup: 3600,  // 默认1小时清理一次空房间
+			Host:              []string{"0.0.0.0"},
+			Port:              9501,
+			Prefix:            "",
+			History:           100,
+			HistoryFile:       historyFile,
+			StorageDir:        storageDir,
+			Auth:              false,
+			RoomAuth:          map[string]string{},
+			Cert:              "",
+			Key:               "",
+			RoomList:          false, // 默认关闭房间列表功能
+			RoomCleanup:       3600,  // 默认1小时清理一次空房间
+			CORSAllowedOrigins: []string{"*"}, // 默认允许所有来源
+			RateLimit:         0,     // 默认禁用速率限制
+			RateLimitBurst:    0,     // 当 RateLimit 为 0 时无效
 		},
 		Text: struct {
 			Limit int `json:"limit"`
@@ -119,13 +126,15 @@ func defaultConfig() *Config {
 			Limit: 4096,
 		},
 		File: struct {
-			Expire int `json:"expire"`
-			Chunk  int `json:"chunk"`
-			Limit  int `json:"limit"`
+			Expire          int `json:"expire"`
+			Chunk           int `json:"chunk"`
+			Limit           int `json:"limit"`
+			CleanupInterval int `json:"cleanupInterval"`
 		}{
-			Expire: 3600,
-			Chunk:  1 * _MB,
-			Limit:  256 * _MB,
+			Expire:          3600,
+			Chunk:           1 * _MB,
+			Limit:           256 * _MB,
+			CleanupInterval: 86400, // 默认1天清理一次过期文件
 		},
 	}
 }
