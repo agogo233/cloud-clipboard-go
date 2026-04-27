@@ -9,28 +9,31 @@
     "server": {
         // 监听的 IP 地址，省略或设为 null 则会监听所有网卡的IP地址
         "host": [
-            "127.0.0.1"
+            "0.0.0.0"
         ],
         "port": 9501, // 端口号，falsy 值表示不监听
         "prefix": "", // 部署时的URL前缀，例如想要在 http://localhost/prefix/ 访问，则将这一项设为 /prefix
-        "history": 10, // 消息历史记录的数量
-        "auth": false, // 全局入口密码。只要设置了就对所有房间生效，保证旧密码升级后仍可用
-        "roomAuth": {
-            "private": "", // 空字符串表示该房间只接受全局 auth
-            "finance": "finance-pass" // 非空字符串表示该房间额外接受独立密码
-        },
+        "history": 100, // 消息历史记录的数量
+        "auth": false, // 是否在连接时要求使用密码认证，falsy 值表示不使用
         "historyFile": null, // 自定义历史记录存储路径，默认为当前目录的 history.json
-        "storageDir": null, // 自定义文件存储目录，默认为临时文件夹的.cloud-clipboard-storage目录
+        "storageDir": null, // 自定义文件存储目录，默认为 ./uploads
         "roomList": false, // 房间列表开关,默认false
-        "roomCleanup": 3600 //房间清理周期(秒)，清理消息数0的房间
+        "roomCleanup": 86400, // 房间清理周期(秒)，清理消息数0的房间 (默认 24小时)
+        "corsAllowedOrigins": ["*"], // CORS允许的来源，支持:
+        //   - 具体域名: "http://example.com"
+        //   - 通配符: "*" (允许所有来源，但不支持credentials)
+        //   - null: "null" (允许file://协议)
+        "rateLimit": 100, // 每秒最大请求数，0表示禁用
+        "rateLimitBurst": 200 // 速率限制突发数
     },
     "text": {
         "limit": 4096 // 文本的长度限制
     },
     "file": {
         "expire": 3600, // 上传文件的有效期，超过有效期后自动删除，单位为秒
-        "chunk": 1048576, // 上传文件的分片大小，不能超过 5 MB，单位为 byte
-        "limit": 104857600 // 上传文件的大小限制，单位为 byte
+        "chunk": 2097152, // 上传文件的分片大小，不能超过 5 MB，单位为 byte (默认 2MB)
+        "limit": 268435456, // 上传文件的大小限制，单位为 byte (默认 256MB)
+        "cleanupInterval": 86400 // 文件清理间隔，单位为秒，默认为1天
     }
 }
 ```
@@ -40,12 +43,8 @@
 >
 > “密码认证”的说明：
 >
-> 如果启用“密码认证”，只有输入正确的密码才能连接到服务端并查看对应房间的剪贴板内容。
-> 可以将 `server.auth` 字段设为 `true`（随机生成密码）或字符串（自定义全局密码）来启用这个功能。
-> 如果设置了 `server.auth`，它始终作为全局入口密码，对所有房间生效。
-> `server.roomAuth` 不会让 `server.auth` 失效；它只是给指定房间增加一个额外可用密码。
-> `server.roomAuth` 中值为空字符串时，该房间只接受全局 `server.auth`；值为非空字符串时，该房间同时接受全局 `server.auth` 和该房间自己的密码。
-> 未通过认证的用户不会在房间列表里看到受保护房间。
+> 如果启用“密码认证”，只有输入正确的密码才能连接到服务端并查看剪贴板内容。
+> 可以将 `server.auth` 字段设为 `true`（随机生成六位密码）或字符串（自定义密码）来启用这个功能，启动服务端后终端会以 `Authorization code: ******` 的格式输出当前使用的密码。
 
 
 ### HTTP API

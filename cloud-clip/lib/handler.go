@@ -6,6 +6,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,17 +19,12 @@ import (
 func (s *ClipboardServer) handle_server(w http.ResponseWriter, r *http.Request) {
 	s.logger.Printf("处理 /server 请求，来自: %s", get_remote_ip(r))
 	authNeeded := false
-	authorized := true
-	roomProtected := false
-	globalPassword := normalizeAuthValue(s.config.Server.Auth)
-	if _, hasRoom := r.URL.Query()["room"]; hasRoom {
-		room := r.URL.Query().Get("room")
-		authNeeded = s.resolveRoomAuth(room).Required
-		authorized = s.canAccessRoom(room, extractAuthToken(r))
-		roomProtected = s.hasRoomAuthEntry(room)
-	} else if globalPassword != "" {
+	if authStr, ok := s.config.Server.Auth.(string); ok && authStr != "" {
 		authNeeded = true
-		authorized = s.canAccessRoom("default", extractAuthToken(r))
+	} else if authBool, ok := s.config.Server.Auth.(bool); ok && authBool {
+		// 如同 authMiddleware 中的注释，如果 auth: true 但没有密码，这是一种不明确状态。
+		// 客户端可能需要知道是否需要认证。
+		authNeeded = true
 	}
 
 	wsProtocol := "ws"
@@ -37,13 +33,10 @@ func (s *ClipboardServer) handle_server(w http.ResponseWriter, r *http.Request) 
 	}
 
 	response := map[string]interface{}{
-		"server":        fmt.Sprintf("%s://%s%s/push", wsProtocol, r.Host, s.config.Server.Prefix),
-		"auth":          authNeeded,
-		"authorized":    authorized,
-		"roomProtected": roomProtected,
+		"server": fmt.Sprintf("%s://%s%s/push", wsProtocol, r.Host, s.config.Server.Prefix),
+		"auth":   authNeeded,
 		"config": map[string]interface{}{
 			"server": map[string]interface{}{
-				"history":  s.config.Server.History,
 				"roomList": s.config.Server.RoomList,
 			},
 		},
@@ -57,27 +50,58 @@ func (s *ClipboardServer) handle_server(w http.ResponseWriter, r *http.Request) 
 
 func (s *ClipboardServer) handle_push(w http.ResponseWriter, r *http.Request) {
 	ip := get_remote_ip(r)
-	room := normalizeRoomName(r.URL.Query().Get("room"))
+	room := r.URL.Query().Get("room")
+	if room == "" {
+		room = "default"
+	}
+
+	if !isValidRoomName(room) {
+		s.logger.Printf("无效的房间名: %s", room)
+		http.Error(w, "无效的房间名", http.StatusBadRequest)
+		return
+	}
+
 	s.logger.Printf("处理 /push WebSocket 连接请求，来自: %s, 房间: %s", ip, room)
 
-	requirement := s.resolveRoomAuth(room)
-	authNeeded := requirement.Required
+	authNeeded := false
+	var expectedPassword string
+	// 从 s.config.Server.Auth 获取期望的密码（可能是随机生成的或配置的）
+	if authStr, ok := s.config.Server.Auth.(string); ok && authStr != "" {
+		authNeeded = true
+		expectedPassword = authStr
+	}
+	// 注意：布尔型 true 的情况已在 NewClipboardServer 中处理并转换为字符串密码或空字符串
+
 	if authNeeded {
-		token := extractAuthToken(r)
+		token := r.URL.Query().Get("auth")
+		if expectedPassword == "" { // 这种情况理论上不应发生，因为 NewClipboardServer 会处理
+			s.logger.Printf("WebSocket 认证失败: 服务器端未配置有效密码，但需要认证。来自 IP: %s, 房间: %s", ip, room)
+			http.Error(w, "Unauthorized: Server authentication misconfiguration", http.StatusUnauthorized)
+			return
+		}
 		if token == "" {
 			s.logger.Printf("WebSocket 认证失败: 未提供 token。来自 IP: %s, 房间: %s", ip, room)
 			http.Error(w, "Unauthorized: Missing token", http.StatusUnauthorized)
 			return
 		}
-		if !s.canAccessRoom(room, token) {
-			s.logger.Printf("WebSocket 认证失败: 提供的 token 与房间 '%s' 的认证配置不匹配。来自 IP: %s", room, ip)
+		if token != expectedPassword {
+			s.logger.Printf("WebSocket 认证失败: 无效 token。来自 IP: %s, 房间: %s", ip, room)
 			http.Error(w, "Unauthorized: Invalid token", http.StatusUnauthorized)
 			return
 		}
 		s.logger.Printf("WebSocket 认证成功。来自 IP: %s, 房间: %s", ip, room)
 	}
 
-	conn, err := upgrader.Upgrade(w, r, nil)
+	wsUpgrader := websocket.Upgrader{
+		CheckOrigin: func(r *http.Request) bool {
+			origin := r.Header.Get("Origin")
+			host := r.Host
+			// 统一使用服务器的 isAllowedOrigin 方法，拒绝空来源
+			return s.isAllowedOrigin(origin, host)
+		},
+	}
+
+	conn, err := wsUpgrader.Upgrade(w, r, nil)
 	if err != nil {
 		s.logger.Printf("错误: WebSocket 升级失败: %v", err)
 		return
@@ -174,7 +198,6 @@ func (s *ClipboardServer) handle_push(w http.ResponseWriter, r *http.Request) {
 	clientConfigData := struct {
 		Version string `json:"version"`
 		Server  struct {
-			History  int    `json:"history"`
 			Prefix   string `json:"prefix"`
 			RoomList bool   `json:"roomList"`
 		} `json:"server"`
@@ -182,24 +205,33 @@ func (s *ClipboardServer) handle_push(w http.ResponseWriter, r *http.Request) {
 			Limit int `json:"limit"`
 		} `json:"text"`
 		File struct {
-			Expire int `json:"expire"`
-			Chunk  int `json:"chunk"`
-			Limit  int `json:"limit"`
+			Expire          int `json:"expire"`
+			Chunk           int `json:"chunk"`
+			Limit           int `json:"limit"`
+			CleanupInterval int `json:"cleanupInterval"`
 		} `json:"file"`
 		Auth bool `json:"auth"`
 	}{
 		Version: server_version,
 		Server: struct {
-			History  int    `json:"history"`
 			Prefix   string `json:"prefix"`
 			RoomList bool   `json:"roomList"`
 		}{
-			History:  s.config.Server.History,
 			Prefix:   s.config.Server.Prefix,
 			RoomList: s.config.Server.RoomList,
 		},
 		Text: s.config.Text,
-		File: s.config.File,
+		File: struct {
+			Expire          int `json:"expire"`
+			Chunk           int `json:"chunk"`
+			Limit           int `json:"limit"`
+			CleanupInterval int `json:"cleanupInterval"`
+		}{
+			Expire:          s.config.File.Expire,
+			Chunk:           s.config.File.Chunk,
+			Limit:           s.config.File.Limit,
+			CleanupInterval: s.config.File.CleanupInterval,
+		},
 		Auth: authNeeded,
 	}
 
@@ -236,10 +268,15 @@ func (s *ClipboardServer) handle_push(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *ClipboardServer) handle_file(w http.ResponseWriter, r *http.Request) {
-	// 修改 UUID 提取逻辑
 	pathPart := strings.TrimPrefix(r.URL.Path, s.config.Server.Prefix+"/file/")
-	pathSegments := strings.SplitN(pathPart, "/", 2) // 最多分割成两部分
-	uuid := pathSegments[0]                          // 第一部分总是 UUID
+	pathSegments := strings.SplitN(pathPart, "/", 2)
+	uuid := pathSegments[0]
+
+	if !isValidUUID(uuid) {
+		s.logger.Printf("无效的 UUID: %s", uuid)
+		http.Error(w, "无效的文件标识符", http.StatusBadRequest)
+		return
+	}
 
 	s.logger.Printf("处理文件请求: %s, 方法: %s", uuid, r.Method)
 
@@ -328,7 +365,15 @@ func (s *ClipboardServer) handle_text(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	room := normalizeRoomName(r.URL.Query().Get("room"))
+	room := r.URL.Query().Get("room")
+	if room == "" {
+		room = "default"
+	}
+
+	if !isValidRoomName(room) {
+		http.Error(w, "无效的房间名", http.StatusBadRequest)
+		return
+	}
 
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -447,9 +492,16 @@ func (s *ClipboardServer) handle_upload(w http.ResponseWriter, r *http.Request) 
 	contentType := r.Header.Get("Content-Type")
 	s.logger.Printf("处理上传请求，路径: %s, 内容类型: %s, 来自: %s", path, contentType, get_remote_ip(r))
 
-	room := normalizeRoomName(r.URL.Query().Get("room"))
+	room := r.URL.Query().Get("room")
+	if room == "" {
+		room = "default"
+	}
 
-	// 处理 /upload/chunk 路径（文件名初始化请求）
+	if !isValidRoomName(room) {
+		http.Error(w, "无效的房间名", http.StatusBadRequest)
+		return
+	}
+
 	if strings.HasSuffix(path, "/upload/chunk") && contentType == "text/plain" {
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -460,23 +512,27 @@ func (s *ClipboardServer) handle_upload(w http.ResponseWriter, r *http.Request) 
 		defer r.Body.Close()
 
 		filename := string(body)
+
+		if !isValidFilename(filename) {
+			s.logger.Printf("无效的文件名: %s", filename)
+			http.Error(w, "无效的文件名", http.StatusBadRequest)
+			return
+		}
+
 		uuid := gen_UUID()
 		s.logger.Printf("初始化分块上传: %s, 生成UUID: %s", filename, uuid)
 
-		// 创建文件信息直接记录到 uploadFileMap 中
 		expireTime := time.Now().Unix() + int64(s.config.File.Expire)
 		s.runMutex.Lock()
 		s.uploadFileMap[uuid] = File{
 			Name:       filename,
 			UUID:       uuid,
-			Size:       0, // 初始大小为0
+			Size:       0,
 			ExpireTime: expireTime,
 			UploadTime: time.Now().Unix(),
-			Room:       room,
 		}
 		s.runMutex.Unlock()
 
-		// 返回UUID响应
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"result": map[string]string{"uuid": uuid},
@@ -508,15 +564,36 @@ func (s *ClipboardServer) handle_upload(w http.ResponseWriter, r *http.Request) 
 	defer file.Close()
 
 	fileName := handler.Filename
+
+	if !isValidFilename(fileName) {
+		s.logger.Printf("无效的文件名: %s", fileName)
+		http.Error(w, "无效的文件名", http.StatusBadRequest)
+		return
+	}
+
 	fileSize := handler.Size
 	s.logger.Printf("收到文件上传: %s, 大小: %d, 房间: %s", fileName, fileSize, room)
 
-	// 生成唯一文件名 (UUID)
+	header := make([]byte, 512)
+	if _, err := file.Read(header); err != nil {
+		s.logger.Printf("错误: 读取文件头失败: %v", err)
+		http.Error(w, "无法读取文件", http.StatusBadRequest)
+		return
+	}
+	file.Seek(0, 0)
+
+	mimeType := http.DetectContentType(header)
+	if !isAllowedMimeType(mimeType) {
+		s.logger.Printf("错误: 不允许的文件类型: %s", mimeType)
+		http.Error(w, "不允许的文件类型", http.StatusBadRequest)
+		return
+	}
+
 	uuid := gen_UUID()
 	filePath := filepath.Join(s.storageFolder, uuid)
 
-	// 保存文件
-	dst, err := os.Create(filePath)
+	// 创建文件时使用 0600 权限，防止其他用户读取上传内容
+	dst, err := os.OpenFile(filePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		s.logger.Printf("错误: 创建文件 %s 失败: %v", filePath, err)
 		http.Error(w, "无法保存文件", http.StatusInternalServerError)
@@ -540,7 +617,6 @@ func (s *ClipboardServer) handle_upload(w http.ResponseWriter, r *http.Request) 
 		Size:       fileSize,
 		UploadTime: timestamp,
 		ExpireTime: expireTime,
-		Room:       room,
 	}
 
 	s.runMutex.Lock() // 保护 uploadFileMap
@@ -589,8 +665,14 @@ func (s *ClipboardServer) handle_chunk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 从路径中提取 UUID
 	uuid := strings.TrimPrefix(r.URL.Path, s.config.Server.Prefix+"/upload/chunk/")
+
+	if !isValidUUID(uuid) {
+		s.logger.Printf("无效的 UUID: %s", uuid)
+		http.Error(w, "无效的文件标识符", http.StatusBadRequest)
+		return
+	}
+
 	s.logger.Printf("处理分块上传请求, UUID: %s, 来自: %s", uuid, get_remote_ip(r))
 
 	s.runMutex.Lock()
@@ -656,9 +738,18 @@ func (s *ClipboardServer) handle_finish(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// 从路径中提取 UUID
 	uuid := strings.TrimPrefix(r.URL.Path, s.config.Server.Prefix+"/upload/finish/")
-	room := normalizeRoomName(r.URL.Query().Get("room"))
+
+	if !isValidUUID(uuid) {
+		s.logger.Printf("无效的 UUID: %s", uuid)
+		http.Error(w, "无效的文件标识符", http.StatusBadRequest)
+		return
+	}
+
+	room := r.URL.Query().Get("room")
+	if room == "" {
+		room = "default"
+	}
 
 	s.logger.Printf("处理上传完成请求, UUID: %s, 房间: %s, 来自: %s", uuid, room, get_remote_ip(r))
 
@@ -670,10 +761,6 @@ func (s *ClipboardServer) handle_finish(w http.ResponseWriter, r *http.Request) 
 		s.logger.Printf("错误: 无效的 UUID: %s", uuid)
 		http.Error(w, "无效的 UUID", http.StatusBadRequest)
 		return
-	}
-
-	if room == "default" && fileInfo.Room != "" {
-		room = normalizeRoomName(fileInfo.Room)
 	}
 
 	// 生成消息相关信息
@@ -739,41 +826,32 @@ func (s *ClipboardServer) handle_revoke(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	token := extractAuthToken(r)
-	requestedRoom, hasRequestedRoom := r.URL.Query()["room"]
-	_ = requestedRoom
+	room := r.URL.Query().Get("room") // 撤销也可能需要房间上下文
 
 	s.messageQueue.Lock()
-	var foundMsg PostEvent
+	var foundMsg *PostEvent // 指向 PostEvent
 	foundIndex := -1
-	unauthorized := false
 
 	for i := range s.messageQueue.List { // 使用大写 L
+		// 假设 PostEvent 的 ID 是通过其 Data 字段的 ID() 方法访问的
 		if s.messageQueue.List[i].Data.ID() == id {
-			messageRoom := normalizeRoomName(s.messageQueue.List[i].Data.Room())
-			if hasRequestedRoom && messageRoom != normalizeRoomName(r.URL.Query().Get("room")) {
-				continue
+			// 检查房间匹配
+			if room == "" || s.messageQueue.List[i].Data.Room() == "" || s.messageQueue.List[i].Data.Room() == room {
+				foundMsg = &s.messageQueue.List[i]
+				foundIndex = i
+				break
 			}
-			if !s.canAccessRoom(messageRoom, token) {
-				unauthorized = true
-				continue
-			}
-			foundMsg = s.messageQueue.List[i]
-			foundIndex = i
-			break
 		}
 	}
-	if foundIndex != -1 {
+	// ...
+	if foundMsg != nil {
 		// 从消息队列中移除
 		s.messageQueue.List = append(s.messageQueue.List[:foundIndex], s.messageQueue.List[foundIndex+1:]...) // 使用大写 L
 	}
 	s.messageQueue.Unlock()
-	if foundIndex == -1 {
-		if unauthorized {
-			writeAuthJSONError(w, http.StatusUnauthorized, "无权访问该房间")
-			return
-		}
-		s.logger.Printf("尝试撤销未找到的消息 ID: %d", id)
+	// ...
+	if foundMsg == nil {
+		s.logger.Printf("尝试撤销未找到的消息 ID: %d (房间: '%s')", id, room)
 		http.Error(w, "消息未找到", http.StatusNotFound)
 		return
 	}
@@ -800,18 +878,15 @@ func (s *ClipboardServer) handle_revoke(w http.ResponseWriter, r *http.Request) 
 		Event: "revoke",
 		Data:  map[string]int{"id": id}, // 前端期望的载荷
 	}
-	s.broadcastWebSocketMessage(revokeWsMsg, foundMsg.Data.Room()) // 使用新的广播函数
+	s.broadcastWebSocketMessage(revokeWsMsg, room) // 使用新的广播函数
 	s.saveHistoryData()
 }
 
 func (s *ClipboardServer) handleClearAll(w http.ResponseWriter, r *http.Request) {
-	normalizedRoom := normalizeRoomName(r.URL.Query().Get("room"))
-	if !s.canAccessRoom(normalizedRoom, extractAuthToken(r)) {
-		writeAuthJSONError(w, http.StatusUnauthorized, "无权访问该房间")
-		return
-	}
+	room := r.URL.Query().Get("room")
+	normalizedRoom := normalizeRoomName(room) // 应用规范化：空字符串 -> "default"
 
-	s.logger.Printf("处理 /revoke/all 请求 (规范化后: '%s')", normalizedRoom)
+	s.logger.Printf("处理 /revoke/all 请求 (房间: '%s', 规范化后: '%s')", room, normalizedRoom)
 
 	s.messageQueue.Lock()
 	var newMsgList []PostEvent
@@ -829,21 +904,24 @@ func (s *ClipboardServer) handleClearAll(w http.ResponseWriter, r *http.Request)
 	s.messageQueue.Unlock()
 
 	// 删除关联的文件
-	s.runMutex.Lock() // 保护 uploadFileMap
+	s.runMutex.Lock()
 	var filesToRemove []string
-	for uuid, fileInfo := range s.uploadFileMap {
-		if normalizeRoomName(fileInfo.Room) == normalizedRoom {
+	if room == "" { // 清空所有文件
+		for uuid := range s.uploadFileMap {
 			filesToRemove = append(filesToRemove, uuid)
-			delete(s.uploadFileMap, uuid)
 		}
+		s.uploadFileMap = make(map[string]File)
 	}
 	s.runMutex.Unlock()
 
-	for _, uuid := range filesToRemove {
-		filePath := filepath.Join(s.storageFolder, uuid)
-		if err := os.Remove(filePath); err != nil {
-			if !os.IsNotExist(err) {
-				s.logger.Printf("警告: 清理房间 %s 时删除文件 %s 失败: %v", normalizedRoom, filePath, err)
+	// 删除物理文件（在锁外进行）
+	if len(filesToRemove) > 0 {
+		for _, uuid := range filesToRemove {
+			filePath := filepath.Join(s.storageFolder, uuid)
+			if err := os.Remove(filePath); err != nil {
+				if !os.IsNotExist(err) {
+					s.logger.Printf("警告: 清除所有时删除文件 %s 失败: %v", filePath, err)
+				}
 			}
 		}
 	}
@@ -851,9 +929,9 @@ func (s *ClipboardServer) handleClearAll(w http.ResponseWriter, r *http.Request)
 	// 广播 clearAll 事件
 	clearWsMsg := WebSocketMessage{
 		Event: "clearAll",
-		Data:  map[string]string{"room": normalizedRoom}, // 前端期望的载荷
+		Data:  map[string]string{"room": room}, // 前端期望的载荷
 	}
-	s.broadcastWebSocketMessage(clearWsMsg, normalizedRoom) // 使用新的广播函数
+	s.broadcastWebSocketMessage(clearWsMsg, room) // 使用新的广播函数
 	s.saveHistoryData()
 
 	w.WriteHeader(http.StatusOK)
@@ -894,115 +972,95 @@ func (s *ClipboardServer) handleContent(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "无效的内容 ID", http.StatusBadRequest)
 		return
 	}
-	token := extractAuthToken(r)
-	_, hasRequestedRoom := r.URL.Query()["room"]
-	requestedRoom := normalizeRoomName(r.URL.Query().Get("room"))
-	s.logger.Printf("处理内容请求, ID: %d, 房间参数存在: %t, JSON请求: %t", id, hasRequestedRoom, isJSONRequest)
+	room := r.URL.Query().Get("room") // 可选的房间参数
+	s.logger.Printf("处理内容请求, ID: %d, 房间: '%s', JSON请求: %t", id, room, isJSONRequest)
 
 	s.messageQueue.Lock()
 	defer s.messageQueue.Unlock()
-	unauthorized := false
 
 	// 遍历消息列表寻找匹配的消息
 	for _, msg := range s.messageQueue.List {
 		// 检查ID是否匹配
 		if msg.Data.ID() == id {
-			messageRoom := normalizeRoomName(msg.Data.Room())
-			if hasRequestedRoom && messageRoom != requestedRoom {
-				continue
-			}
-			if !s.canAccessRoom(messageRoom, token) {
-				unauthorized = true
-				continue
-			}
+			// 检查房间是否匹配（如果指定了房间）
+			if room == "" || msg.Data.Room() == "" || msg.Data.Room() == room {
+				// 根据消息类型处理
+				switch msg.Data.Type() {
+				case "file":
+					if msg.Data.FileReceive != nil {
+						if isJSONRequest {
+							// 返回JSON格式的文件信息
+							fileReceive := msg.Data.FileReceive
+							responseType := DetermineResponseType(fileReceive.Name)
 
-			// 根据消息类型处理
-			switch msg.Data.Type() {
-			case "file":
-				if msg.Data.FileReceive != nil {
-					if isJSONRequest {
-						// 返回JSON格式的文件信息
-						fileReceive := msg.Data.FileReceive
-						responseType := DetermineResponseType(fileReceive.Name)
+							responseData := map[string]interface{}{
+								"type":      responseType,
+								"name":      fileReceive.Name,
+								"size":      fileReceive.Size,
+								"uuid":      fileReceive.Cache,
+								"url":       fileReceive.URL,
+								"id":        strconv.Itoa(msg.Data.ID()),
+								"timestamp": fileReceive.Timestamp,
+							}
 
-						responseData := map[string]interface{}{
-							"type":      responseType,
-							"name":      fileReceive.Name,
-							"size":      fileReceive.Size,
-							"uuid":      fileReceive.Cache,
-							"url":       fileReceive.URL,
-							"id":        strconv.Itoa(msg.Data.ID()),
-							"timestamp": fileReceive.Timestamp,
+							w.Header().Set("Content-Type", "application/json")
+							json.NewEncoder(w).Encode(responseData)
+							s.logger.Printf("以JSON格式返回文件信息, ID: %d", id)
+							return
+						} else {
+							// 文件类型，重定向到文件URL
+							cacheUUID := msg.Data.FileReceive.Cache
+							filename := msg.Data.FileReceive.Name
+							scheme := getScheme(r)
+							encodedFilename := url.PathEscape(filename)
+
+							fileURL := fmt.Sprintf("%s://%s%s/file/%s/%s",
+								scheme,
+								r.Host,
+								s.config.Server.Prefix,
+								cacheUUID,
+								encodedFilename,
+							)
+							s.logger.Printf("找到文件内容, 重定向到: %s", fileURL)
+							http.Redirect(w, r, fileURL, http.StatusFound)
+							return
 						}
-
-						w.Header().Set("Content-Type", "application/json")
-						json.NewEncoder(w).Encode(responseData)
-						s.logger.Printf("以JSON格式返回文件信息, ID: %d", id)
-						return
 					}
+				case "text":
+					if msg.Data.TextReceive != nil {
+						// 返回格式判断优先级：1. isJSONRequest参数 2. Accept头
+						if isJSONRequest || strings.Contains(r.Header.Get("Accept"), "application/json") {
+							// JSON格式响应
+							responseData := map[string]interface{}{
+								"type":      "text",
+								"content":   msg.Data.TextReceive.Content,
+								"id":        strconv.Itoa(msg.Data.ID()),
+								"timestamp": msg.Data.TextReceive.Timestamp,
+							}
 
-					filePath := filepath.Join(s.storageFolder, msg.Data.FileReceive.Cache)
-					file, openErr := os.Open(filePath)
-					if openErr != nil {
-						s.logger.Printf("错误: 打开文件失败: %v", openErr)
-						http.Error(w, "文件在磁盘上未找到", http.StatusNotFound)
-						return
-					}
-					defer file.Close()
-
-					stat, statErr := file.Stat()
-					if statErr != nil {
-						s.logger.Printf("错误: 获取文件状态失败: %v", statErr)
-						http.Error(w, "无法获取文件状态", http.StatusInternalServerError)
-						return
-					}
-
-					dispositionType := "inline"
-					if r.URL.Query().Get("download") == "true" {
-						dispositionType = "attachment"
-					}
-					w.Header().Set("Content-Disposition", fmt.Sprintf("%s; filename=%q", dispositionType, msg.Data.FileReceive.Name))
-					http.ServeContent(w, r, msg.Data.FileReceive.Name, stat.ModTime(), file)
-					return
-				}
-			case "text":
-				if msg.Data.TextReceive != nil {
-					// 返回格式判断优先级：1. isJSONRequest参数 2. Accept头
-					if isJSONRequest || strings.Contains(r.Header.Get("Accept"), "application/json") {
-						// JSON格式响应
-						responseData := map[string]interface{}{
-							"type":      "text",
-							"content":   msg.Data.TextReceive.Content,
-							"id":        strconv.Itoa(msg.Data.ID()),
-							"timestamp": msg.Data.TextReceive.Timestamp,
+							w.Header().Set("Content-Type", "application/json")
+							json.NewEncoder(w).Encode(responseData)
+							s.logger.Printf("以JSON格式返回文本内容, ID: %d", id)
+							return
+						} else {
+							// 默认返回纯文本
+							w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+							content := msg.Data.TextReceive.Content
+							if !strings.HasSuffix(content, "\n") {
+								content += "\n"
+							}
+							w.Write([]byte(content))
+							s.logger.Printf("以纯文本格式返回文本内容, ID: %d", id)
+							return
 						}
-
-						w.Header().Set("Content-Type", "application/json")
-						json.NewEncoder(w).Encode(responseData)
-						s.logger.Printf("以JSON格式返回文本内容, ID: %d", id)
-						return
 					}
-
-					// 默认返回纯文本
-					w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-					content := msg.Data.TextReceive.Content
-					if !strings.HasSuffix(content, "\n") {
-						content += "\n"
-					}
-					w.Write([]byte(content))
-					s.logger.Printf("以纯文本格式返回文本内容, ID: %d", id)
-					return
 				}
 			}
 		}
 	}
 
 	// 内容未找到时的响应格式也遵循JSON请求参数
-	if unauthorized && hasRequestedRoom {
-		writeAuthJSONError(w, http.StatusUnauthorized, "无权访问该房间")
-		return
-	}
-	s.logger.Printf("未找到内容 ID: %d", id)
+	s.logger.Printf("未找到内容 ID: %d (房间: '%s')", id, room)
 	if isJSONRequest {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusNotFound)
@@ -1013,9 +1071,7 @@ func (s *ClipboardServer) handleContent(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *ClipboardServer) handleLatestContent(w http.ResponseWriter, r *http.Request) {
-	token := extractAuthToken(r)
-	_, hasRequestedRoom := r.URL.Query()["room"]
-	requestedRoom := normalizeRoomName(r.URL.Query().Get("room"))
+	room := r.URL.Query().Get("room")
 
 	// // 检查是否是 latest.json 请求
 	isJSONRequest := strings.HasSuffix(r.URL.Path, "latest.json")
@@ -1024,14 +1080,14 @@ func (s *ClipboardServer) handleLatestContent(w http.ResponseWriter, r *http.Req
 		isJSONRequest = true
 	}
 
-	s.logger.Printf("处理最新内容请求 (房间参数存在: %t, JSON请求: %t)", hasRequestedRoom, isJSONRequest)
+	s.logger.Printf("处理最新内容请求 (房间: '%s', JSON请求: %t)", room, isJSONRequest)
 
 	s.messageQueue.Lock()
 	defer s.messageQueue.Unlock()
 
 	// 检查消息队列是否为空
 	if len(s.messageQueue.List) == 0 {
-		s.logger.Printf("没有可用的内容")
+		s.logger.Printf("没有可用的内容 (房间: '%s')", room)
 		if isJSONRequest {
 			// 如果是JSON请求，返回JSON格式的404响应
 			w.Header().Set("Content-Type", "application/json")
@@ -1045,17 +1101,11 @@ func (s *ClipboardServer) handleLatestContent(w http.ResponseWriter, r *http.Req
 	}
 
 	// 从后向前查找匹配房间的最新消息
-	unauthorized := false
 	for i := len(s.messageQueue.List) - 1; i >= 0; i-- {
 		msg := s.messageQueue.List[i]
-		messageRoom := normalizeRoomName(msg.Data.Room())
 
 		// 检查房间匹配 (空房间参数表示匹配任何房间)
-		if hasRequestedRoom && messageRoom != requestedRoom {
-			continue
-		}
-		if !s.canAccessRoom(messageRoom, token) {
-			unauthorized = true
+		if room != "" && msg.Data.Room() != "" && msg.Data.Room() != room {
 			continue
 		}
 
@@ -1100,7 +1150,7 @@ func (s *ClipboardServer) handleLatestContent(w http.ResponseWriter, r *http.Req
 			}
 
 			json.NewEncoder(w).Encode(responseData)
-			s.logger.Printf("以JSON格式返回最新内容 (类型: %s, 房间: '%s')", responseType, messageRoom)
+			s.logger.Printf("以JSON格式返回最新内容 (类型: %s, 房间: '%s')", responseType, room)
 			return
 		}
 
@@ -1171,11 +1221,7 @@ func (s *ClipboardServer) handleLatestContent(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	if unauthorized && hasRequestedRoom {
-		writeAuthJSONError(w, http.StatusUnauthorized, "无权访问该房间")
-		return
-	}
-	s.logger.Printf("未找到匹配的最新内容")
+	s.logger.Printf("未找到匹配的最新内容 (房间: '%s')", room)
 	if isJSONRequest {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusNotFound)
@@ -1187,12 +1233,14 @@ func (s *ClipboardServer) handleLatestContent(w http.ResponseWriter, r *http.Req
 
 // handleRooms 处理房间列表请求
 func (s *ClipboardServer) handleRooms(w http.ResponseWriter, r *http.Request) {
-	// 添加 CORS 头
-	w.Header().Set("Access-Control-Allow-Origin", "*")
+	origin := r.Header.Get("Origin")
+	if origin != "" && s.isAllowedOrigin(origin, r.Host) {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+	}
 	w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Room-Auth-Tokens")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 
-	// 处理预检请求
 	if r.Method == "OPTIONS" {
 		w.WriteHeader(http.StatusOK)
 		return
@@ -1216,7 +1264,7 @@ func (s *ClipboardServer) handleRooms(w http.ResponseWriter, r *http.Request) {
 
 	s.logger.Printf("处理房间列表请求，来自: %s", get_remote_ip(r))
 
-	roomList := s.getRoomList(extractAuthTokens(r))
+	roomList := s.getRoomList()
 
 	response := RoomListResponse{
 		Rooms: roomList,

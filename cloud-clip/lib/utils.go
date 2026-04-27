@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"regexp"
 
 	"image"
 	"image/jpeg"
@@ -81,13 +82,13 @@ func gen_UUID() string {
 	return uuid.New().String()
 }
 
-func random_bytes(n int) []byte {
+func random_bytes(n int) ([]byte, error) {
 	b := make([]byte, n)
 	_, err := rand.Read(b)
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
-	return b
+	return b, nil
 }
 
 // ------ gen thumbnail
@@ -335,4 +336,141 @@ func getScheme(r *http.Request) string {
 		return "https"
 	}
 	return "http"
+}
+
+// isAllowedOrigin 验证 Origin 是否允许
+func isAllowedOrigin(origin, host string) bool {
+	if origin == "" {
+		return true
+	}
+	
+	// 允许同源请求
+	if strings.Contains(origin, "://"+host) {
+		return true
+	}
+	
+	// TODO: 从配置读取 CORS 白名单
+	// 例如：["https://example.com", "https://app.example.com"]
+	
+	// 对于非同源请求，暂时拒绝（更安全的默认策略）
+	return false
+}
+
+// isValidUUID 验证 UUID 格式
+func isValidUUID(uuidStr string) bool {
+	if uuidStr == "" {
+		return false
+	}
+	
+	// 标准 UUID 格式: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+	pattern := "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+	matched, _ := regexp.MatchString(pattern, uuidStr)
+	return matched
+}
+
+// sanitizeFilename 清理文件名，防止路径遍历
+func sanitizeFilename(filename string) string {
+	if filename == "" {
+		return "unnamed"
+	}
+	
+	// 移除路径分隔符
+	filename = strings.ReplaceAll(filename, "/", "_")
+	filename = strings.ReplaceAll(filename, "\\", "_")
+	filename = strings.ReplaceAll(filename, "..", "_")
+	
+	// 限制长度
+	if len(filename) > 255 {
+		filename = filename[:255]
+	}
+	
+	return strings.TrimSpace(filename)
+}
+
+// validateRoomName 验证房间名称
+func validateRoomName(room string) error {
+	if room == "" {
+		return nil
+	}
+	
+	if len(room) > 100 {
+		return fmt.Errorf("房间名称过长（最大 100 字符）")
+	}
+	
+	for _, r := range room {
+		if (r < 32 || r > 126) || r == '/' || r == '\\' {
+			return fmt.Errorf("房间名称包含非法字符")
+		}
+	}
+	
+	return nil
+}
+
+// isValidRoomName 验证房间名称
+func isValidRoomName(room string) bool {
+	if room == "" || room == "default" {
+		return true
+	}
+	if len(room) > 100 {
+		return false
+	}
+	pattern := `^[a-zA-Z0-9_-]+$`
+	matched, _ := regexp.MatchString(pattern, room)
+	return matched
+}
+
+// isValidFilename 验证文件名
+func isValidFilename(filename string) bool {
+	if filename == "" || len(filename) > 255 {
+		return false
+	}
+	forbiddenChars := []string{"/", "\\", ":", "*", "?", "\"", "<", ">", "|", "\x00"}
+	for _, char := range forbiddenChars {
+		if strings.Contains(filename, char) {
+			return false
+		}
+	}
+	forbiddenNames := []string{"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"}
+	upperName := strings.ToUpper(filename)
+	for _, name := range forbiddenNames {
+		if upperName == name {
+			return false
+		}
+	}
+	if strings.HasPrefix(filename, ".") {
+		return false
+	}
+	if strings.HasSuffix(filename, " ") || strings.HasSuffix(filename, ".") {
+		return false
+	}
+	return true
+}
+
+// allowedMimeTypes 允许的 MIME 类型白名单
+var allowedMimeTypes = map[string]bool{
+	"image/jpeg":              true,
+	"image/png":               true,
+	"image/gif":               true,
+	"image/webp":              true,
+	"image/svg+xml":           true,
+	"audio/mpeg":              true,
+	"audio/wav":               true,
+	"audio/ogg":               true,
+	"video/mp4":               true,
+	"video/webm":              true,
+	"video/quicktime":         true,
+	"text/plain":              true,
+	"text/html":               true,
+	"text/css":                true,
+	"text/javascript":         true,
+	"application/json":        true,
+	"application/pdf":         true,
+	"application/zip":         true,
+	"application/x-tar":       true,
+	"application/gzip":        true,
+}
+
+// isAllowedMimeType 检查 MIME 类型是否允许
+func isAllowedMimeType(mimeType string) bool {
+	return allowedMimeTypes[mimeType]
 }

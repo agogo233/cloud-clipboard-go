@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os" // 确保导入 os 包
 	"path/filepath"
 	"runtime/debug"
@@ -24,13 +25,40 @@ import (
 	"github.com/ua-parser/uap-go/uaparser"
 )
 
-var (
-	upgrader = websocket.Upgrader{
-		CheckOrigin: func(r *http.Request) bool {
-			return true
-		},
+
+// normalizeAuth 将 Auth 配置标准化为字符串类型
+func normalizeAuth(auth interface{}) (interface{}, error) {
+	switch v := auth.(type) {
+	case string:
+		return v, nil
+	case bool:
+		if v {
+			pwd, err := generateRandomString(8)
+			if err != nil {
+				return "", fmt.Errorf("生成随机密码失败: %w", err)
+			}
+			return pwd, nil
+		}
+		return "", nil
+	case int:
+		if v != 0 {
+			return strconv.Itoa(v), nil
+		}
+		return "", nil
+	case float64:
+		if v != 0 {
+			return strconv.FormatFloat(v, 'f', 0, 64), nil
+		}
+		return "", nil
+	case json.Number:
+		if s := string(v); s != "" && s != "0" {
+			return s, nil
+		}
+		return "", nil
+	default:
+		return "", fmt.Errorf("不支持的 Auth 类型: %T", auth)
 	}
-)
+}
 
 var server_version = "go verion by Jonnyan404"
 var build_git_hash = show_bin_info()
@@ -39,41 +67,43 @@ var build_git_hash = show_bin_info()
 func NewClipboardServer(cfg *Config) (*ClipboardServer, error) {
 	logger := log.New(os.Stdout, "ClipboardServer: ", log.LstdFlags|log.Lshortfile)
 
+	// 处理存储目录：清理并转为绝对路径
 	storageFolder := "./uploads"
 	if cfg.Server.StorageDir != "" {
-		storageFolder = cfg.Server.StorageDir
+		storageFolder = filepath.Clean(cfg.Server.StorageDir)
+	} else {
+		storageFolder = filepath.Clean(storageFolder)
 	}
-
-	// 转换为绝对路径用于日志显示
 	absStorageFolder, err := filepath.Abs(storageFolder)
 	if err != nil {
-		logger.Printf("警告: 无法获取存储目录的绝对路径: %v，使用原始路径: %s", err, storageFolder)
-		absStorageFolder = storageFolder
+		return nil, fmt.Errorf("无法解析存储目录路径: %w", err)
 	}
+	// 确保父目录存在且可访问
+	storageFolder = absStorageFolder
 
-	if err := os.MkdirAll(storageFolder, 0755); err != nil {
-		logger.Printf("无法创建存储目录 %s: %v", absStorageFolder, err)
-		// 根据需求，这里可以是致命错误
-		// return nil, fmt.Errorf("无法创建存储目录 %s: %w", absStorageFolder, err)
-	} else {
-		logger.Printf("存储目录设置为: %s", absStorageFolder)
+	// 创建存储目录（权限 0700）
+	if err := os.MkdirAll(storageFolder, 0700); err != nil {
+		return nil, fmt.Errorf("无法创建存储目录 %s: %w", storageFolder, err)
 	}
+	logger.Printf("存储目录设置为: %s (权限 0700)", storageFolder)
 
+	// 处理历史文件路径：清理并确保在存储目录内（除非明确配置）
 	historyFilePath := filepath.Join(storageFolder, "history.json")
 	if cfg.Server.HistoryFile != "" {
-		historyFilePath = cfg.Server.HistoryFile
-	} else {
-		cfg.Server.HistoryFile = historyFilePath // 更新配置对象中的路径
-		logger.Printf("历史文件路径未指定，使用默认: %s", historyFilePath)
+		userPath := filepath.Clean(cfg.Server.HistoryFile)
+		absUserPath, err := filepath.Abs(userPath)
+		if err != nil {
+			return nil, fmt.Errorf("历史文件路径无效: %w", err)
+		}
+		// 检查是否在存储目录内（严格的子目录检查）
+		if !strings.HasPrefix(filepath.ToSlash(absUserPath), filepath.ToSlash(storageFolder)+"/") {
+			return nil, fmt.Errorf("历史文件必须在存储目录内，拒绝路径穿越")
+		}
+		historyFilePath = absUserPath
 	}
-
-	// 转换为绝对路径用于日志显示
-	absHistoryFilePath, err := filepath.Abs(historyFilePath)
-	if err != nil {
-		logger.Printf("警告: 无法获取历史文件的绝对路径: %v，使用原始路径: %s", err, historyFilePath)
-		absHistoryFilePath = historyFilePath
-	}
-	logger.Printf("历史文件路径设置为: %s", absHistoryFilePath)
+	// 更新配置中的路径
+	cfg.Server.HistoryFile = historyFilePath
+	logger.Printf("历史文件路径设置为: %s", historyFilePath)
 
 	mqHistoryLen := 100 // 默认历史长度
 	if cfg.Server.History > 0 {
@@ -84,59 +114,43 @@ func NewClipboardServer(cfg *Config) (*ClipboardServer, error) {
 
 	uaParser := uaparser.NewFromSaved() // 初始化UA解析器
 
-	// 处理认证：如果 cfg.Server.Auth 是布尔值 true，则生成随机密码
-	if authBool, ok := cfg.Server.Auth.(bool); ok && authBool {
-		randomPassword, err := generateRandomString(8)
-		if err != nil {
-			logger.Printf("警告: 生成随机密码失败: %v。认证可能无法正常工作。", err)
-			// 根据策略，这里可以决定是否继续或返回错误
-			// cfg.Server.Auth = "" // 清空，使其认证失败
-		} else {
-			cfg.Server.Auth = randomPassword // 将随机密码存回配置（内存中）
-			logger.Printf("认证已启用，随机生成的密码为: %s", randomPassword)
-			fmt.Printf("== \033[07m 认证密码 \033[0m: \033[33m%s\033[0m\n", randomPassword)
+	// 处理认证：标准化 cfg.Server.Auth 为字符串类型
+	var authErr error
+	cfg.Server.Auth, authErr = normalizeAuth(cfg.Server.Auth)
+	if authErr != nil {
+		return nil, fmt.Errorf("认证配置无效: %w", authErr)
+	}
+	if cfg.Server.Auth != "" {
+		logger.Printf("认证已启用，使用密码（长度: %d）", len(cfg.Server.Auth.(string)))
+		if pwd, _ := cfg.Server.Auth.(string); pwd != "" {
+			fmt.Printf("== \033[07m 认证密码 \033[0m: \033[33m%s\033[0m\n", pwd)
 		}
-	} else if authStr, ok := cfg.Server.Auth.(string); ok && authStr != "" {
-		logger.Printf("认证已启用，使用配置的密码。")
-	} else if authInt, ok := cfg.Server.Auth.(int); ok && authInt != 0 {
-		// 将整数转换为字符串
-		strPassword := strconv.Itoa(authInt)
-		cfg.Server.Auth = strPassword
-		logger.Printf("认证已启用，使用转换为字符串的整数密码: %s", strPassword)
-	} else if authFloat, ok := cfg.Server.Auth.(float64); ok && authFloat != 0 {
-		// JSON解析数字默认使用float64，需要将其转换为字符串
-		strPassword := strconv.FormatFloat(authFloat, 'f', 0, 64)
-		cfg.Server.Auth = strPassword
-		logger.Printf("认证已启用，使用转换为字符串的数字密码: %s", strPassword)
-	} else if authNumber, ok := cfg.Server.Auth.(json.Number); ok {
-		// 处理json.Number类型（在一些JSON解析配置中可能会出现）
-		strPassword := string(authNumber)
-		cfg.Server.Auth = strPassword
-		logger.Printf("认证已启用，使用转换为字符串的JSON数字密码: %s", strPassword)
 	} else {
 		logger.Printf("认证未启用。")
-		cfg.Server.Auth = "" // 确保在未配置或配置为false时为空字符串
 	}
-	cfg.Server.RoomAuth = normalizeRoomAuthConfig(cfg.Server.RoomAuth)
 
 	s := &ClipboardServer{
-		config:          cfg,
-		logger:          logger,
-		messageQueue:    mq,
-		websockets:      make(map[*websocket.Conn]bool),
-		room_ws:         make(map[*websocket.Conn]string),
-		uploadFileMap:   make(map[string]File),
-		deviceConnected: make(map[string]DeviceMeta),
-		storageFolder:   storageFolder,
-		historyFilePath: historyFilePath,
-		parser:          uaParser,
-		connDeviceIDMap: make(map[*websocket.Conn]string),
-		deviceHashSeed:  murmur3.Sum32(random_bytes(32)) & 0xffffffff, // 在此处初始化种子
-
-		// 初始化房间管理相关字段
-		roomStats:      make(map[string]*RoomStat),
-		roomStatsMutex: sync.RWMutex{},
+		config:           cfg,
+		logger:           logger,
+		messageQueue:     mq,
+		websockets:       make(map[*websocket.Conn]bool),
+		room_ws:          make(map[*websocket.Conn]string),
+		uploadFileMap:    make(map[string]File),
+		deviceConnected:  make(map[string]DeviceMeta),
+		storageFolder:    storageFolder,
+		historyFilePath:  historyFilePath,
+		parser:           uaParser,
+		connDeviceIDMap:  make(map[*websocket.Conn]string),
+		roomStats:        make(map[string]*RoomStat),
+		roomStatsMutex:   sync.RWMutex{},
 	}
+
+	// 初始化设备哈希种子
+	seed, err := random_bytes(32)
+	if err != nil {
+		return nil, fmt.Errorf("无法生成设备哈希种子: %w", err)
+	}
+	s.deviceHashSeed = murmur3.Sum32(seed) & 0xffffffff
 
 	if err := s.loadHistoryData(); err != nil {
 		s.logger.Printf("警告: 加载历史记录失败: %v. 将以空历史记录启动。", err)
@@ -173,13 +187,25 @@ func (s *ClipboardServer) loadHistoryData() error {
 	}
 
 	s.messageQueue.Lock()
+	// 将 loadedHist.Receive ([]ReceiveHolder) 转换为 []PostEvent
 	s.messageQueue.List = make([]PostEvent, 0, len(loadedHist.Receive))
-	s.messageQueue.nextid = 1
 	for _, rh := range loadedHist.Receive {
-		s.messageQueue.appendLocked(PostEvent{
+		s.messageQueue.List = append(s.messageQueue.List, PostEvent{
 			Event: rh.Type(), // 从 ReceiveHolder 获取事件类型
 			Data:  rh,        // ReceiveHolder 赋值给 PostEvent.Data
 		})
+	}
+
+	// 确保 nextid 至少是加载的最后一个消息的 ID + 1
+	if len(s.messageQueue.List) > 0 {
+		lastID := s.messageQueue.List[len(s.messageQueue.List)-1].Data.ID()
+		if s.messageQueue.nextid <= lastID {
+			s.messageQueue.nextid = lastID + 1
+		}
+	}
+
+	if len(s.messageQueue.List) > s.messageQueue.history_len {
+		s.messageQueue.List = s.messageQueue.List[len(s.messageQueue.List)-s.messageQueue.history_len:]
 	}
 	s.messageQueue.Unlock()
 
@@ -194,7 +220,6 @@ func (s *ClipboardServer) loadHistoryData() error {
 					Size:       fileRec.Size,
 					ExpireTime: fileRec.Expire,
 					UploadTime: rh.Timestamp(), // 使用 ReceiveHolder 的 Timestamp 方法
-					Room:       normalizeRoomName(rh.Room()),
 				}
 			} else {
 				s.logger.Printf("历史记录中的文件 %s (UUID: %s) 在磁盘上未找到，将不加载到文件映射中。", fileRec.Name, fileRec.Cache)
@@ -241,7 +266,7 @@ func (s *ClipboardServer) saveHistoryData() {
 		return
 	}
 
-	if err := os.WriteFile(s.historyFilePath, data, 0644); err != nil {
+	if err := os.WriteFile(s.historyFilePath, data, 0600); err != nil {
 		s.logger.Printf("写入历史文件 %s 时出错: %v", s.historyFilePath, err)
 	} else {
 		s.logger.Printf("历史记录已成功保存到 %s", s.historyFilePath)
@@ -314,18 +339,27 @@ func (s *ClipboardServer) setupRoutes() {
 	mux.HandleFunc(prefix+"/server", s.handle_server)
 	mux.HandleFunc(prefix+"/push", s.handle_push)
 	mux.HandleFunc(prefix+"/rooms", s.handleRooms)
-	mux.HandleFunc(prefix+"/file/", s.authMiddleware(s.handle_file))
-	mux.HandleFunc(prefix+"/text", s.authMiddleware(s.handle_text))
-	mux.HandleFunc(prefix+"/upload", s.authMiddleware(s.handle_upload))
-	mux.HandleFunc(prefix+"/upload/chunk", s.authMiddleware(s.handle_upload))
-	mux.HandleFunc(prefix+"/upload/chunk/", s.authMiddleware(s.handle_chunk))
-	mux.HandleFunc(prefix+"/upload/finish/", s.authMiddleware(s.handle_finish))
-	mux.HandleFunc(prefix+"/revoke/", s.handle_revoke)
-	mux.HandleFunc(prefix+"/revoke/all", s.handleClearAll)
-	mux.HandleFunc(prefix+"/content/", s.handleContent)
+	mux.HandleFunc(prefix+"/file/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			s.rateLimitMiddleware(s.handle_file)(w, r)
+		} else {
+			s.rateLimitMiddleware(s.authMiddleware(s.handle_file))(w, r)
+		}
+	})
+	mux.HandleFunc(prefix+"/text", s.rateLimitMiddleware(s.authMiddleware(s.handle_text)))
+	mux.HandleFunc(prefix+"/upload", s.rateLimitMiddleware(s.authMiddleware(s.handle_upload)))
+	mux.HandleFunc(prefix+"/upload/chunk", s.rateLimitMiddleware(s.authMiddleware(s.handle_upload)))
+	mux.HandleFunc(prefix+"/upload/chunk/", s.rateLimitMiddleware(s.authMiddleware(s.handle_chunk)))
+	mux.HandleFunc(prefix+"/upload/finish/", s.rateLimitMiddleware(s.authMiddleware(s.handle_finish)))
+	mux.HandleFunc(prefix+"/revoke/", s.rateLimitMiddleware(s.authMiddleware(s.handle_revoke)))
+	mux.HandleFunc(prefix+"/revoke/all", s.rateLimitMiddleware(s.authMiddleware(s.handleClearAll)))
+	mux.HandleFunc(prefix+"/content/", s.rateLimitMiddleware(s.authMiddleware(s.handleContent)))
 
 	s.httpServer = &http.Server{
-		Handler: mux,
+		Handler:      mux,
+		ReadTimeout:  15 * time.Second,
+		WriteTimeout: 30 * time.Second,
+		IdleTimeout:  120 * time.Second,
 	}
 }
 
@@ -448,10 +482,13 @@ func (s *ClipboardServer) Start() error {
 	}
 
 	// 等待任何一个服务器出错或全部正常关闭
-	err := <-errChan
-	s.logger.Printf("一个或多个 HTTP 服务器出错: %v", err)
-	// 尝试优雅关闭所有服务器
-	s.Stop()
+	var err error
+	select {
+	case err = <-errChan:
+		s.logger.Printf("一个或多个 HTTP 服务器出错: %v", err)
+		// 尝试优雅关闭所有服务器
+		s.Stop()
+	}
 
 	s.runMutex.Lock()
 	s.isRunning = false
@@ -490,8 +527,11 @@ func (s *ClipboardServer) cleanExpiredFilesLoop() {
 		s.logger.Println("文件过期时间设置为0或负数，不启动过期文件清理任务。")
 		return
 	}
-	// 清理间隔可以配置，例如 s.config.File.ExpireCheckInterval，默认为5分钟
-	checkInterval := 5 * time.Minute
+	// 清理间隔，默认5分钟
+	checkInterval := time.Duration(s.config.File.CleanupInterval) * time.Second
+	if checkInterval <= 0 {
+		checkInterval = 5 * time.Minute
+	}
 	s.logger.Printf("后台过期文件清理任务已启动，检查间隔: %v", checkInterval)
 	ticker := time.NewTicker(checkInterval)
 	defer ticker.Stop()
@@ -507,14 +547,13 @@ func (s *ClipboardServer) performCleanExpiredFiles() {
 	currentTime := time.Now().Unix()
 	var toRemove []string
 
-	// 注意：并发访问 s.uploadFileMap 需要加锁
-	// s.mapMutex.Lock() // 假设有一个用于保护 map 的锁
+	s.runMutex.Lock()
 	for uuid, fileInfo := range s.uploadFileMap {
 		if fileInfo.ExpireTime < currentTime {
 			toRemove = append(toRemove, uuid)
 		}
 	}
-	// s.mapMutex.Unlock()
+	s.runMutex.Unlock()
 
 	if len(toRemove) > 0 {
 		s.logger.Printf("发现 %d 个过期文件需要移除。", len(toRemove))
@@ -522,15 +561,15 @@ func (s *ClipboardServer) performCleanExpiredFiles() {
 		for _, uuid := range toRemove {
 			filePath := filepath.Join(s.storageFolder, uuid)
 			if err := os.Remove(filePath); err != nil {
-				if !os.IsNotExist(err) { // 如果文件不存在，则不是一个错误
+				if !os.IsNotExist(err) {
 					s.logger.Printf("移除文件 %s 时出错: %v", filePath, err)
 				}
 			} else {
 				s.logger.Printf("已移除过期文件: %s (UUID: %s)", filePath, uuid)
 			}
-			// s.mapMutex.Lock()
-			delete(s.uploadFileMap, uuid) // 从 map 中移除
-			// s.mapMutex.Unlock()
+			s.runMutex.Lock()
+			delete(s.uploadFileMap, uuid)
+			s.runMutex.Unlock()
 			removedCount++
 		}
 		if removedCount > 0 {
@@ -653,50 +692,169 @@ func hash_murmur3(data []byte, seed uint32) uint32 {
 	return h.Sum32()
 }
 
+func (s *ClipboardServer) isAllowedOrigin(origin string, host string) bool {
+	// 1. 始终拒绝空来源攻击
+	if origin == "" {
+		return false
+	}
+
+	allowedOrigins := s.config.Server.CORSAllowedOrigins
+
+	// 2. 如果配置了白名单，严格按列表匹配
+	if len(allowedOrigins) > 0 {
+		for _, allowed := range allowedOrigins {
+			if allowed == "*" {
+				return true
+			}
+			if allowed == "null" && origin == "null" {
+				return true
+			}
+			if origin == allowed {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 3. 未配置白名单时，只允许同源请求（安全默认）
+	// 解析 origin 的 host 部分与请求的 Host 比较
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	return u.Host == host
+}
+
 func (s *ClipboardServer) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// 添加 CORS 头，允许跨域请求
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Room-Auth-Tokens")
+		origin := r.Header.Get("Origin")
 
-		// 处理预检请求
+		if origin != "" {
+			hasWildcard := false
+			for _, allowed := range s.config.Server.CORSAllowedOrigins {
+				if allowed == "*" {
+					hasWildcard = true
+					break
+				}
+			}
+
+			if s.isAllowedOrigin(origin, r.Host) {
+				if hasWildcard {
+					w.Header().Set("Access-Control-Allow-Origin", "*")
+				} else {
+					w.Header().Set("Access-Control-Allow-Origin", origin)
+					w.Header().Set("Access-Control-Allow-Credentials", "true")
+				}
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+				w.Header().Set("Access-Control-Max-Age", "86400")
+				if !hasWildcard {
+					w.Header().Set("Vary", "Origin")
+				}
+			} else {
+				http.Error(w, "Origin not allowed", http.StatusForbidden)
+				return
+			}
+		}
+
 		if r.Method == "OPTIONS" {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
 
-		requirement := s.resolveRoomAuth(s.inferRequestRoom(r))
-		if !requirement.Required {
+		// 快速路径：如果不需要认证，直接调用下一个处理函数
+		authNeeded := false
+		var expectedPassword string
+
+		// 处理所有可能的类型：string、bool、int、float64
+		switch auth := s.config.Server.Auth.(type) {
+		case string:
+			if auth != "" {
+				authNeeded = true
+				expectedPassword = auth
+			}
+		case bool:
+			// bool true 的情况已在 NewClipboardServer 中处理为随机密码
+			if auth {
+				authNeeded = true
+				// expectedPassword 应该已经在 NewClipboardServer 中设置
+				if authStr, ok := s.config.Server.Auth.(string); ok {
+					expectedPassword = authStr
+				}
+			}
+		case int:
+			authNeeded = true
+			expectedPassword = strconv.Itoa(auth)
+		case float64:
+			authNeeded = true
+			expectedPassword = strconv.FormatFloat(auth, 'f', 0, 64)
+		}
+
+		if !authNeeded {
 			next.ServeHTTP(w, r)
 			return
 		}
 
-		token := extractAuthToken(r)
+		// 获取认证令牌 - 先检查 Authorization 头，再检查查询参数
+		token := ""
+
+		// 检查 Authorization 头
+		authHeader := r.Header.Get("Authorization")
+		if authHeader != "" {
+			parts := strings.Split(authHeader, " ")
+			if len(parts) == 2 && strings.ToLower(parts[0]) == "bearer" {
+				token = parts[1]
+			} else {
+				// 尝试将整个头部作为令牌（向后兼容）
+				token = authHeader
+			}
+		}
+
+		// 如果头部没有令牌，尝试从查询参数获取
+		if token == "" {
+			token = r.URL.Query().Get("auth")
+		}
 
 		clientIP := get_remote_ip(r)
 
 		// 验证令牌
 		if token == "" {
-			s.logger.Printf("认证失败: 未提供令牌。来自 IP: %s, 路径: %s, 房间: %s", clientIP, r.URL.Path, requirement.Room)
-			writeAuthJSONError(w, http.StatusUnauthorized, "需要认证令牌")
+			s.logger.Printf("认证失败: 未提供令牌。来自 IP: %s, 路径: %s", clientIP, r.URL.Path)
+
+			// 返回结构化的 JSON 错误响应
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			json.NewEncoder(w).Encode(map[string]string{
+				"error":   "Unauthorized",
+				"message": "需要认证令牌",
+			})
 			return
 		}
 
-		if requirement.Password == "" {
+		if expectedPassword == "" {
 			s.logger.Printf("认证失败: 服务器认证配置错误。来自 IP: %s", clientIP)
-			writeAuthJSONError(w, http.StatusInternalServerError, "服务器认证配置错误")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]string{
+				"error":   "ServerError",
+				"message": "服务器认证配置错误",
+			})
 			return
 		}
 
-		if token != requirement.Password {
-			s.logger.Printf("认证失败: 无效令牌。来自 IP: %s, 路径: %s, 房间: %s", clientIP, r.URL.Path, requirement.Room)
-			writeAuthJSONError(w, http.StatusUnauthorized, "无效的认证令牌")
+		if token != expectedPassword {
+			s.logger.Printf("认证失败: 无效令牌。来自 IP: %s, 路径: %s", clientIP, r.URL.Path)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			json.NewEncoder(w).Encode(map[string]string{
+				"error":   "Unauthorized",
+				"message": "无效的认证令牌",
+			})
 			return
 		}
 
 		// 认证成功
-		s.logger.Printf("认证成功: IP: %s, 路径: %s, 房间: %s", clientIP, r.URL.Path, requirement.Room)
+		s.logger.Printf("认证成功: IP: %s, 路径: %s", clientIP, r.URL.Path)
 		next.ServeHTTP(w, r)
 	}
 }
@@ -774,7 +932,7 @@ func (s *ClipboardServer) updateRoomDeviceCount(room string, deviceID string, co
 }
 
 // getRoomList 获取房间列表
-func (s *ClipboardServer) getRoomList(tokens []string) []RoomInfo {
+func (s *ClipboardServer) getRoomList() []RoomInfo {
 	if !s.config.Server.RoomList {
 		return []RoomInfo{}
 	}
@@ -839,19 +997,6 @@ func (s *ClipboardServer) getRoomList(tokens []string) []RoomInfo {
 
 	var roomList []RoomInfo
 	for room := range allRooms {
-		accessible := s.canAccessRoom(room, "")
-		if !accessible {
-			for _, token := range tokens {
-				if s.canAccessRoom(room, token) {
-					accessible = true
-					break
-				}
-			}
-		}
-		if !accessible {
-			continue
-		}
-
 		// 显示时转换：default 显示为空字符串
 		displayRoom := room
 		if room == "default" {
@@ -881,7 +1026,6 @@ func (s *ClipboardServer) getRoomList(tokens []string) []RoomInfo {
 			DeviceCount:  deviceCount,
 			LastActive:   lastActive,
 			IsActive:     deviceCount > 0,
-			IsProtected:  s.hasRoomAuthEntry(room),
 		}
 
 		roomList = append(roomList, roomInfo)
@@ -997,8 +1141,7 @@ func (s *ClipboardServer) cleanupEmptyRooms() {
 // normalizeRoomName 统一房间名称处理
 // 空字符串和"default"都转换为"default"，其他保持不变
 func normalizeRoomName(room string) string {
-	room = strings.TrimSpace(room)
-	if room == "" || room == "default" {
+	if room == "" {
 		return "default"
 	}
 	return room
