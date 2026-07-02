@@ -338,24 +338,6 @@ func getScheme(r *http.Request) string {
 	return "http"
 }
 
-// isAllowedOrigin 验证 Origin 是否允许
-func isAllowedOrigin(origin, host string) bool {
-	if origin == "" {
-		return true
-	}
-	
-	// 允许同源请求
-	if strings.Contains(origin, "://"+host) {
-		return true
-	}
-	
-	// TODO: 从配置读取 CORS 白名单
-	// 例如：["https://example.com", "https://app.example.com"]
-	
-	// 对于非同源请求，暂时拒绝（更安全的默认策略）
-	return false
-}
-
 // isValidUUID 验证 UUID 格式
 func isValidUUID(uuidStr string) bool {
 	if uuidStr == "" {

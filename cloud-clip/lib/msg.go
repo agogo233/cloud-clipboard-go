@@ -110,15 +110,19 @@ func (m *PostList) Remove(index int) {
 }
 
 // find item index which m.Data[index].Data.ID() == msgId
-func (m *PostList) FindId(msgId int) int {
-	m.Lock()
-	defer m.Unlock()
+func (m *PostList) findIdLocked(msgId int) int {
 	for i, msg := range m.List {
 		if msg.Data.ID() == msgId {
 			return i
 		}
 	}
-	return -1 // Return -1 if the message ID is not found
+	return -1
+}
+
+func (m *PostList) FindId(msgId int) int {
+	m.Lock()
+	defer m.Unlock()
+	return m.findIdLocked(msgId)
 }
 
 // find item by id and remove it from array
@@ -126,7 +130,7 @@ func (m *PostList) RemoveById(msgId int) int {
 	m.Lock()
 	defer m.Unlock()
 
-	index := m.FindId(msgId)
+	index := m.findIdLocked(msgId)
 	if index != -1 {
 		m.Remove(index)
 	}

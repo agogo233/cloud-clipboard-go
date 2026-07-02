@@ -20,14 +20,11 @@ type Config struct {
 		HistoryFile       string            `json:"historyFile"`
 		StorageDir        string            `json:"storageDir"`
 		Auth              interface{}       `json:"auth"`
-		RoomAuth          map[string]string `json:"roomAuth"`
 		Cert              string            `json:"cert"`
 		Key               string            `json:"key"`
 		RoomList          bool              `json:"roomList"`
 		RoomCleanup       int               `json:"roomCleanup"`
 		CORSAllowedOrigins []string         `json:"corsAllowedOrigins"`
-		RateLimit         int               `json:"rateLimit"`
-		RateLimitBurst    int               `json:"rateLimitBurst"`
 	} `json:"server"`
 	Text struct {
 		Limit int `json:"limit"` //done
@@ -95,14 +92,11 @@ func defaultConfig() *Config {
 			HistoryFile       string            `json:"historyFile"`
 			StorageDir        string            `json:"storageDir"`
 			Auth              interface{}       `json:"auth"`
-			RoomAuth          map[string]string `json:"roomAuth"`
 			Cert              string            `json:"cert"`
 			Key               string            `json:"key"`
 			RoomList          bool              `json:"roomList"`
 			RoomCleanup       int               `json:"roomCleanup"`
 			CORSAllowedOrigins []string         `json:"corsAllowedOrigins"`
-			RateLimit         int               `json:"rateLimit"`
-			RateLimitBurst    int               `json:"rateLimitBurst"`
 		}{
 			Host:              []string{"0.0.0.0"},
 			Port:              9501,
@@ -111,14 +105,11 @@ func defaultConfig() *Config {
 			HistoryFile:       historyFile,
 			StorageDir:        storageDir,
 			Auth:              false,
-			RoomAuth:          map[string]string{},
 			Cert:              "",
 			Key:               "",
 			RoomList:          false, // 默认关闭房间列表功能
 			RoomCleanup:       3600,  // 默认1小时清理一次空房间
 			CORSAllowedOrigins: []string{"*"}, // 默认允许所有来源
-			RateLimit:         0,     // 默认禁用速率限制
-			RateLimitBurst:    0,     // 当 RateLimit 为 0 时无效
 		},
 		Text: struct {
 			Limit int `json:"limit"`

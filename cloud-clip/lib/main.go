@@ -219,7 +219,8 @@ func (s *ClipboardServer) loadHistoryData() error {
 					UUID:       fileRec.Cache,
 					Size:       fileRec.Size,
 					ExpireTime: fileRec.Expire,
-					UploadTime: rh.Timestamp(), // 使用 ReceiveHolder 的 Timestamp 方法
+					UploadTime: rh.Timestamp(),
+					Room:       fileRec.Room,
 				}
 			} else {
 				s.logger.Printf("历史记录中的文件 %s (UUID: %s) 在磁盘上未找到，将不加载到文件映射中。", fileRec.Name, fileRec.Cache)
@@ -1141,6 +1142,7 @@ func (s *ClipboardServer) cleanupEmptyRooms() {
 // normalizeRoomName 统一房间名称处理
 // 空字符串和"default"都转换为"default"，其他保持不变
 func normalizeRoomName(room string) string {
+	room = strings.TrimSpace(room)
 	if room == "" {
 		return "default"
 	}

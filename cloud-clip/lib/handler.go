@@ -16,6 +16,18 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+func extractAuthToken(r *http.Request) string {
+	authHeader := r.Header.Get("Authorization")
+	if authHeader != "" {
+		parts := strings.Split(authHeader, " ")
+		if len(parts) == 2 && strings.EqualFold(parts[0], "bearer") {
+			return parts[1]
+		}
+		return authHeader
+	}
+	return r.URL.Query().Get("auth")
+}
+
 func (s *ClipboardServer) handle_server(w http.ResponseWriter, r *http.Request) {
 	s.logger.Printf("处理 /server 请求，来自: %s", get_remote_ip(r))
 	authNeeded := false
@@ -33,11 +45,14 @@ func (s *ClipboardServer) handle_server(w http.ResponseWriter, r *http.Request) 
 	}
 
 	response := map[string]interface{}{
-		"server": fmt.Sprintf("%s://%s%s/push", wsProtocol, r.Host, s.config.Server.Prefix),
-		"auth":   authNeeded,
+		"server":      fmt.Sprintf("%s://%s%s/push", wsProtocol, r.Host, s.config.Server.Prefix),
+		"auth":        authNeeded,
+		"authorized":  true,
+		"history":     s.config.Server.History,
 		"config": map[string]interface{}{
 			"server": map[string]interface{}{
 				"roomList": s.config.Server.RoomList,
+				"history":  s.config.Server.History,
 			},
 		},
 	}
@@ -73,7 +88,7 @@ func (s *ClipboardServer) handle_push(w http.ResponseWriter, r *http.Request) {
 	// 注意：布尔型 true 的情况已在 NewClipboardServer 中处理并转换为字符串密码或空字符串
 
 	if authNeeded {
-		token := r.URL.Query().Get("auth")
+		token := extractAuthToken(r)
 		if expectedPassword == "" { // 这种情况理论上不应发生，因为 NewClipboardServer 会处理
 			s.logger.Printf("WebSocket 认证失败: 服务器端未配置有效密码，但需要认证。来自 IP: %s, 房间: %s", ip, room)
 			http.Error(w, "Unauthorized: Server authentication misconfiguration", http.StatusUnauthorized)
@@ -530,6 +545,7 @@ func (s *ClipboardServer) handle_upload(w http.ResponseWriter, r *http.Request) 
 			Size:       0,
 			ExpireTime: expireTime,
 			UploadTime: time.Now().Unix(),
+			Room:       room,
 		}
 		s.runMutex.Unlock()
 
@@ -617,6 +633,7 @@ func (s *ClipboardServer) handle_upload(w http.ResponseWriter, r *http.Request) 
 		Size:       fileSize,
 		UploadTime: timestamp,
 		ExpireTime: expireTime,
+		Room:       room,
 	}
 
 	s.runMutex.Lock() // 保护 uploadFileMap
@@ -919,32 +936,28 @@ func (s *ClipboardServer) handleClearAll(w http.ResponseWriter, r *http.Request)
 	// 删除关联的文件
 	s.runMutex.Lock()
 	var filesToRemove []string
-	if room == "" { // 清空所有文件
-		for uuid := range s.uploadFileMap {
+	for uuid, fileInfo := range s.uploadFileMap {
+		if normalizeRoomName(fileInfo.Room) == normalizedRoom {
 			filesToRemove = append(filesToRemove, uuid)
+			delete(s.uploadFileMap, uuid)
 		}
-		s.uploadFileMap = make(map[string]File)
 	}
 	s.runMutex.Unlock()
 
 	// 删除物理文件（在锁外进行）
-	if len(filesToRemove) > 0 {
-		for _, uuid := range filesToRemove {
-			filePath := filepath.Join(s.storageFolder, uuid)
-			if err := os.Remove(filePath); err != nil {
-				if !os.IsNotExist(err) {
-					s.logger.Printf("警告: 清除所有时删除文件 %s 失败: %v", filePath, err)
-				}
-			}
+	for _, uuid := range filesToRemove {
+		filePath := filepath.Join(s.storageFolder, uuid)
+		if err := os.Remove(filePath); err != nil && !os.IsNotExist(err) {
+			s.logger.Printf("警告: 清理房间 %s 时删除文件 %s 失败: %v", normalizedRoom, filePath, err)
 		}
 	}
 
 	// 广播 clearAll 事件
 	clearWsMsg := WebSocketMessage{
 		Event: "clearAll",
-		Data:  map[string]string{"room": room}, // 前端期望的载荷
+		Data:  map[string]string{"room": normalizedRoom}, // 前端期望的载荷
 	}
-	s.broadcastWebSocketMessage(clearWsMsg, room) // 使用新的广播函数
+	s.broadcastWebSocketMessage(clearWsMsg, normalizedRoom) // 使用新的广播函数
 	s.saveHistoryData()
 
 	w.WriteHeader(http.StatusOK)
