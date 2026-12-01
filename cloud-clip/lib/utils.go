@@ -477,6 +477,9 @@ func getScheme(r *http.Request) string {
 	return "http"
 }
 
+// validRoomNamePattern 房间名白名单，包级预编译避免每次调用重新编译
+var validRoomNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+
 // isValidRoomName 验证房间名称：仅允许字母、数字、下划线和连字符，防止路径穿越等非法输入
 func isValidRoomName(room string) bool {
 	if room == "" || room == "default" {
@@ -485,9 +488,7 @@ func isValidRoomName(room string) bool {
 	if len(room) > 100 {
 		return false
 	}
-	pattern := `^[a-zA-Z0-9_-]+$`
-	matched, _ := regexp.MatchString(pattern, room)
-	return matched
+	return validRoomNamePattern.MatchString(room)
 }
 
 // isValidFilename 验证文件名：拒绝路径分隔符、控制字符与 Windows 保留名，防止文件名注入
@@ -501,10 +502,16 @@ func isValidFilename(filename string) bool {
 			return false
 		}
 	}
+	// 拒绝控制字符（含 \n、\r 等），防止日志注入与响应头污染
+	for _, ch := range filename {
+		if ch < 0x20 || ch == 0x7f {
+			return false
+		}
+	}
 	forbiddenNames := []string{"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"}
 	upperName := strings.ToUpper(filename)
 	for _, name := range forbiddenNames {
-		if upperName == name {
+		if upperName == name || strings.HasPrefix(upperName, name+".") {
 			return false
 		}
 	}
