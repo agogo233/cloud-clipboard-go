@@ -2,6 +2,11 @@ name: "Publish Container Image beta"
 on:
   # push:
   workflow_dispatch: # 添加手动触发
+    inputs:
+      version:
+        description: '发布版本号（对应上游 release tag，如 v5.2.2）'
+        required: false
+        default: 'v5.2.2'
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
@@ -27,7 +32,14 @@ jobs:
           echo "CONTAINER_NAME=$CONTAINER_NAME" >> $GITHUB_ENV
           LOWER_NAME=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
           echo "LOWER_NAME=$LOWER_NAME" >> $GITHUB_ENV
-          VERSION=${GITHUB_REF#refs/tags/v}
+          VERSION=${{ github.event.inputs.version }}
+          if [ -z "$VERSION" ] && [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            VERSION=${GITHUB_REF#refs/tags/v}
+          fi
+          # 统一补 v 前缀，与上游 release tag 及资产命名（CCG_server-*-vX.Y.Z.tar.gz）保持一致
+          if [[ "$VERSION" != v* ]]; then
+            VERSION="v$VERSION"
+          fi
           echo "VERSION=$VERSION" >> $GITHUB_ENV
 
       - name: 登录到 GitHub Container Registry
