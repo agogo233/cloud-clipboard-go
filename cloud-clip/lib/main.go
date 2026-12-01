@@ -11,7 +11,6 @@ import (
 	"math/big"
 	"net"
 	"net/http"
-	"net/url"
 	"os" // 确保导入 os 包
 	"path/filepath"
 	"runtime/debug"
@@ -25,40 +24,13 @@ import (
 	"github.com/ua-parser/uap-go/uaparser"
 )
 
-
-// normalizeAuth 将 Auth 配置标准化为字符串类型
-func normalizeAuth(auth interface{}) (interface{}, error) {
-	switch v := auth.(type) {
-	case string:
-		return v, nil
-	case bool:
-		if v {
-			pwd, err := generateRandomString(8)
-			if err != nil {
-				return "", fmt.Errorf("生成随机密码失败: %w", err)
-			}
-			return pwd, nil
-		}
-		return "", nil
-	case int:
-		if v != 0 {
-			return strconv.Itoa(v), nil
-		}
-		return "", nil
-	case float64:
-		if v != 0 {
-			return strconv.FormatFloat(v, 'f', 0, 64), nil
-		}
-		return "", nil
-	case json.Number:
-		if s := string(v); s != "" && s != "0" {
-			return s, nil
-		}
-		return "", nil
-	default:
-		return "", fmt.Errorf("不支持的 Auth 类型: %T", auth)
+var (
+	upgrader = websocket.Upgrader{
+		CheckOrigin: func(r *http.Request) bool {
+			return allowedCORSOrigin(r.Header.Get("Origin")) != ""
+		},
 	}
-}
+)
 
 var server_version = "go verion by Jonnyan404"
 var build_git_hash = show_bin_info()
@@ -67,43 +39,41 @@ var build_git_hash = show_bin_info()
 func NewClipboardServer(cfg *Config) (*ClipboardServer, error) {
 	logger := log.New(os.Stdout, "ClipboardServer: ", log.LstdFlags|log.Lshortfile)
 
-	// 处理存储目录：清理并转为绝对路径
 	storageFolder := "./uploads"
 	if cfg.Server.StorageDir != "" {
-		storageFolder = filepath.Clean(cfg.Server.StorageDir)
-	} else {
-		storageFolder = filepath.Clean(storageFolder)
+		storageFolder = cfg.Server.StorageDir
 	}
+
+	// 转换为绝对路径用于日志显示
 	absStorageFolder, err := filepath.Abs(storageFolder)
 	if err != nil {
-		return nil, fmt.Errorf("无法解析存储目录路径: %w", err)
+		logger.Printf("警告: 无法获取存储目录的绝对路径: %v，使用原始路径: %s", err, storageFolder)
+		absStorageFolder = storageFolder
 	}
-	// 确保父目录存在且可访问
-	storageFolder = absStorageFolder
 
-	// 创建存储目录（权限 0700）
-	if err := os.MkdirAll(storageFolder, 0700); err != nil {
-		return nil, fmt.Errorf("无法创建存储目录 %s: %w", storageFolder, err)
+	if err := os.MkdirAll(storageFolder, 0755); err != nil {
+		logger.Printf("无法创建存储目录 %s: %v", absStorageFolder, err)
+		// 根据需求，这里可以是致命错误
+		// return nil, fmt.Errorf("无法创建存储目录 %s: %w", absStorageFolder, err)
+	} else {
+		logger.Printf("存储目录设置为: %s", absStorageFolder)
 	}
-	logger.Printf("存储目录设置为: %s (权限 0700)", storageFolder)
 
-	// 处理历史文件路径：清理并确保在存储目录内（除非明确配置）
 	historyFilePath := filepath.Join(storageFolder, "history.json")
 	if cfg.Server.HistoryFile != "" {
-		userPath := filepath.Clean(cfg.Server.HistoryFile)
-		absUserPath, err := filepath.Abs(userPath)
-		if err != nil {
-			return nil, fmt.Errorf("历史文件路径无效: %w", err)
-		}
-		// 检查是否在存储目录内（严格的子目录检查）
-		if !strings.HasPrefix(filepath.ToSlash(absUserPath), filepath.ToSlash(storageFolder)+"/") {
-			return nil, fmt.Errorf("历史文件必须在存储目录内，拒绝路径穿越")
-		}
-		historyFilePath = absUserPath
+		historyFilePath = cfg.Server.HistoryFile
+	} else {
+		cfg.Server.HistoryFile = historyFilePath // 更新配置对象中的路径
+		logger.Printf("历史文件路径未指定，使用默认: %s", historyFilePath)
 	}
-	// 更新配置中的路径
-	cfg.Server.HistoryFile = historyFilePath
-	logger.Printf("历史文件路径设置为: %s", historyFilePath)
+
+	// 转换为绝对路径用于日志显示
+	absHistoryFilePath, err := filepath.Abs(historyFilePath)
+	if err != nil {
+		logger.Printf("警告: 无法获取历史文件的绝对路径: %v，使用原始路径: %s", err, historyFilePath)
+		absHistoryFilePath = historyFilePath
+	}
+	logger.Printf("历史文件路径设置为: %s", absHistoryFilePath)
 
 	mqHistoryLen := 100 // 默认历史长度
 	if cfg.Server.History > 0 {
@@ -114,43 +84,62 @@ func NewClipboardServer(cfg *Config) (*ClipboardServer, error) {
 
 	uaParser := uaparser.NewFromSaved() // 初始化UA解析器
 
-	// 处理认证：标准化 cfg.Server.Auth 为字符串类型
-	var authErr error
-	cfg.Server.Auth, authErr = normalizeAuth(cfg.Server.Auth)
-	if authErr != nil {
-		return nil, fmt.Errorf("认证配置无效: %w", authErr)
-	}
-	if cfg.Server.Auth != "" {
-		logger.Printf("认证已启用，使用密码（长度: %d）", len(cfg.Server.Auth.(string)))
-		if pwd, _ := cfg.Server.Auth.(string); pwd != "" {
-			fmt.Printf("== \033[07m 认证密码 \033[0m: \033[33m%s\033[0m\n", pwd)
+	// 处理认证：如果 cfg.Server.Auth 是布尔值 true，则生成随机密码
+	if authBool, ok := cfg.Server.Auth.(bool); ok && authBool {
+		randomPassword, err := generateRandomString(8)
+		if err != nil {
+			logger.Printf("警告: 生成随机密码失败: %v。认证可能无法正常工作。", err)
+			// 根据策略，这里可以决定是否继续或返回错误
+			// cfg.Server.Auth = "" // 清空，使其认证失败
+		} else {
+			cfg.Server.Auth = randomPassword // 将随机密码存回配置（内存中）
+			logger.Printf("认证已启用，随机生成的密码为: %s", randomPassword)
+			fmt.Printf("== \033[07m 认证密码 \033[0m: \033[33m%s\033[0m\n", randomPassword)
 		}
+	} else if authStr, ok := cfg.Server.Auth.(string); ok && authStr != "" {
+		logger.Printf("认证已启用，使用配置的密码。")
+	} else if authInt, ok := cfg.Server.Auth.(int); ok && authInt != 0 {
+		// 将整数转换为字符串
+		strPassword := strconv.Itoa(authInt)
+		cfg.Server.Auth = strPassword
+		logger.Printf("认证已启用，使用转换为字符串的整数密码: %s", strPassword)
+	} else if authFloat, ok := cfg.Server.Auth.(float64); ok && authFloat != 0 {
+		// JSON解析数字默认使用float64，需要将其转换为字符串
+		strPassword := strconv.FormatFloat(authFloat, 'f', 0, 64)
+		cfg.Server.Auth = strPassword
+		logger.Printf("认证已启用，使用转换为字符串的数字密码: %s", strPassword)
+	} else if authNumber, ok := cfg.Server.Auth.(json.Number); ok {
+		// 处理json.Number类型（在一些JSON解析配置中可能会出现）
+		strPassword := string(authNumber)
+		cfg.Server.Auth = strPassword
+		logger.Printf("认证已启用，使用转换为字符串的JSON数字密码: %s", strPassword)
 	} else {
 		logger.Printf("认证未启用。")
+		cfg.Server.Auth = "" // 确保在未配置或配置为false时为空字符串
 	}
+	cfg.Server.RoomAuth = normalizeRoomAuthConfig(cfg.Server.RoomAuth)
 
 	s := &ClipboardServer{
-		config:           cfg,
-		logger:           logger,
-		messageQueue:     mq,
-		websockets:       make(map[*websocket.Conn]bool),
-		room_ws:          make(map[*websocket.Conn]string),
-		uploadFileMap:    make(map[string]File),
-		deviceConnected:  make(map[string]DeviceMeta),
-		storageFolder:    storageFolder,
-		historyFilePath:  historyFilePath,
-		parser:           uaParser,
-		connDeviceIDMap:  make(map[*websocket.Conn]string),
-		roomStats:        make(map[string]*RoomStat),
-		roomStatsMutex:   sync.RWMutex{},
-	}
+		config:          cfg,
+		logger:          logger,
+		messageQueue:    mq,
+		websockets:      make(map[*websocket.Conn]bool),
+		room_ws:         make(map[*websocket.Conn]string),
+		uploadFileMap:   make(map[string]File),
+		deviceConnected: make(map[string]DeviceMeta),
+		storageFolder:   storageFolder,
+		historyFilePath: historyFilePath,
+		parser:          uaParser,
+		connDeviceIDMap: make(map[*websocket.Conn]string),
+		deviceHashSeed:  murmur3.Sum32(random_bytes(32)) & 0xffffffff, // 在此处初始化种子
 
-	// 初始化设备哈希种子
-	seed, err := random_bytes(32)
-	if err != nil {
-		return nil, fmt.Errorf("无法生成设备哈希种子: %w", err)
+		// 初始化房间管理相关字段
+		roomStats:      make(map[string]*RoomStat),
+		roomStatsMutex: sync.RWMutex{},
+
+		// 局域网延迟统计
+		latency: newLatencyTracker(30),
 	}
-	s.deviceHashSeed = murmur3.Sum32(seed) & 0xffffffff
 
 	if err := s.loadHistoryData(); err != nil {
 		s.logger.Printf("警告: 加载历史记录失败: %v. 将以空历史记录启动。", err)
@@ -181,31 +170,29 @@ func (s *ClipboardServer) loadHistoryData() error {
 
 	var loadedHist History // History struct from types.go
 	if err := json.Unmarshal(data, &loadedHist); err != nil {
-		s.logger.Printf("无法解析历史数据 %s: %v。将尝试删除损坏的历史文件。", s.historyFilePath, err)
-		os.Remove(s.historyFilePath)
+		// **不删除**。以前这里写的是 os.Remove —— 一次崩溃/截断就等于「抹掉用户全部历史」，
+		// 而且现场也没了，事后查不出为什么坏。改名留档：数据还在，只是不在启动路径上，
+		// 用户想抢救或想报 bug 都有东西可看。
+		//
+		// 服务端仍然以空历史启动（调用方只打印警告），行为和以前一致 —— 变的只是
+		// 「文件保住了」。
+		quarantined := fmt.Sprintf("%s.corrupt-%s", s.historyFilePath, time.Now().Format("20060102-150405"))
+		if renameErr := os.Rename(s.historyFilePath, quarantined); renameErr != nil {
+			s.logger.Printf("无法解析历史数据 %s: %v。改名留档也失败(%v)，原文件保持不动。", s.historyFilePath, err, renameErr)
+		} else {
+			s.logger.Printf("无法解析历史数据 %s: %v。已改名留档到 %s（未删除）。", s.historyFilePath, err, quarantined)
+		}
 		return fmt.Errorf("无法解析历史数据 %s: %w", s.historyFilePath, err)
 	}
 
 	s.messageQueue.Lock()
-	// 将 loadedHist.Receive ([]ReceiveHolder) 转换为 []PostEvent
 	s.messageQueue.List = make([]PostEvent, 0, len(loadedHist.Receive))
+	s.messageQueue.nextid = 1
 	for _, rh := range loadedHist.Receive {
-		s.messageQueue.List = append(s.messageQueue.List, PostEvent{
+		s.messageQueue.appendLocked(PostEvent{
 			Event: rh.Type(), // 从 ReceiveHolder 获取事件类型
 			Data:  rh,        // ReceiveHolder 赋值给 PostEvent.Data
 		})
-	}
-
-	// 确保 nextid 至少是加载的最后一个消息的 ID + 1
-	if len(s.messageQueue.List) > 0 {
-		lastID := s.messageQueue.List[len(s.messageQueue.List)-1].Data.ID()
-		if s.messageQueue.nextid <= lastID {
-			s.messageQueue.nextid = lastID + 1
-		}
-	}
-
-	if len(s.messageQueue.List) > s.messageQueue.history_len {
-		s.messageQueue.List = s.messageQueue.List[len(s.messageQueue.List)-s.messageQueue.history_len:]
 	}
 	s.messageQueue.Unlock()
 
@@ -219,8 +206,8 @@ func (s *ClipboardServer) loadHistoryData() error {
 					UUID:       fileRec.Cache,
 					Size:       fileRec.Size,
 					ExpireTime: fileRec.Expire,
-					UploadTime: rh.Timestamp(),
-					Room:       fileRec.Room,
+					UploadTime: rh.Timestamp(), // 使用 ReceiveHolder 的 Timestamp 方法
+					Room:       normalizeRoomName(rh.Room()),
 				}
 			} else {
 				s.logger.Printf("历史记录中的文件 %s (UUID: %s) 在磁盘上未找到，将不加载到文件映射中。", fileRec.Name, fileRec.Cache)
@@ -233,7 +220,41 @@ func (s *ClipboardServer) loadHistoryData() error {
 	return nil
 }
 
+// saveHistoryAsync 触发一次历史落盘，但**可等待**。
+//
+// 为什么不直接写 `go s.saveHistoryData()`：裸的 goroutine 没有任何句柄，
+// 谁都不知道它什么时候写完。于是两件事会踩坑 ——
+//  1. 进程退出时最后一次改动可能还没落盘；
+//  2. 测试里更明显：t.TempDir() 的清理会和它抢同一个目录，报
+//     "TempDir RemoveAll cleanup: directory not empty"（TestBoardColumnUpdate 因此偶发失败）。
+//
+// 计数器让「等它写完」成为一件有名字、有位置的事。
+func (s *ClipboardServer) saveHistoryAsync() {
+	s.historyWriteWG.Add(1)
+	go func() {
+		defer s.historyWriteWG.Done()
+		s.saveHistoryData()
+	}()
+}
+
+// WaitForHistoryWrites 等到所有在途的历史落盘结束。
+// Stop() 会调它；测试也在清理阶段调（见 newShortcutServer）。
+func (s *ClipboardServer) WaitForHistoryWrites() {
+	s.historyWriteWG.Wait()
+}
+
 func (s *ClipboardServer) saveHistoryData() {
+	// 串行化整段（快照 → 序列化 → 落盘），不是只锁落盘那一步。
+	//
+	// 这个方法有 7 个调用点，其中 handler.go 里两处是 `go s.saveHistoryData()`（改正文、
+	// 看板挪列）—— 两个并发请求会同时进来。messageQueue 的锁只保护内存切片、不保护文件，
+	// 两个 os.WriteFile 并发写同一路径会让内容交错。
+	//
+	// 锁在 messageQueue 之前拿：全项目只有这一处获取 historySaveMutex，不存在
+	// 「持 messageQueue 锁再进这里」的反向路径，所以不会死锁。
+	s.historySaveMutex.Lock()
+	defer s.historySaveMutex.Unlock()
+
 	s.logger.Printf("尝试将历史记录保存到: %s", s.historyFilePath)
 
 	s.messageQueue.Lock()
@@ -267,7 +288,9 @@ func (s *ClipboardServer) saveHistoryData() {
 		return
 	}
 
-	if err := os.WriteFile(s.historyFilePath, data, 0600); err != nil {
+	// 原子写：写临时文件 → fsync → rename。以前是 os.WriteFile 直接覆盖，
+	// 写到一半进程被杀就会留下半截 JSON，下次启动被当成损坏文件（旧逻辑还会把它删掉）。
+	if err := writeFileAtomic(s.historyFilePath, data, 0644); err != nil {
 		s.logger.Printf("写入历史文件 %s 时出错: %v", s.historyFilePath, err)
 	} else {
 		s.logger.Printf("历史记录已成功保存到 %s", s.historyFilePath)
@@ -286,9 +309,10 @@ func (s *ClipboardServer) filterHistoryMessagesLocked() {
 		if msg.Data.FileReceive != nil {
 			fileRec := msg.Data.FileReceive
 			fileInfo, existsInMap := s.uploadFileMap[fileRec.Cache]
-			if !existsInMap || fileInfo.ExpireTime < now {
+			expired := fileInfo.ExpireTime > 0 && fileInfo.ExpireTime < now
+			if !existsInMap || expired {
 				s.logger.Printf("从历史记录中过滤掉文件消息: %s (UUID: %s)，原因: 文件不存在或已过期。", fileRec.Name, fileRec.Cache)
-				if existsInMap && fileInfo.ExpireTime < now {
+				if existsInMap && expired {
 					delete(s.uploadFileMap, fileRec.Cache)
 				}
 				continue
@@ -318,12 +342,18 @@ func (s *ClipboardServer) setupRoutes() {
 	s.logger.Println("正在设置路由...")
 	prefix := s.config.Server.Prefix
 	mux := http.NewServeMux()
+
+	// 前端静态资源（+ 前端路由兜底）。两种来源统一成 fs.FS：
+	//   - 外部目录：os.DirFS（老实现的 http.Dir 不是 fs.FS，读不了外壳）
+	//   - 嵌入式：go:embed 里的 static 子目录
+	// 存到 s.staticFS 上：`/s/<token>` 要把 OG 卡片注入同一个外壳（见 spa_shell.go）。
+	var staticFS fs.FS
 	if *flg_static_dir != "" { // 检查配置中的外部静态目录
 		s.logger.Printf("从外部目录提供静态文件: %s", *flg_static_dir)
 		if _, statErr := os.Stat(*flg_static_dir); os.IsNotExist(statErr) {
 			s.logger.Printf("警告: 配置的外部静态目录 %s 不存在。将不提供前端服务。", *flg_static_dir)
 		} else {
-			mux.Handle(prefix+"/", http.StripPrefix(prefix, compressionMiddleware(http.FileServer(http.Dir(*flg_static_dir)))))
+			staticFS = os.DirFS(*flg_static_dir)
 		}
 	} else if hasEmbeddedStatic() { // 直接检测是否有嵌入的静态文件
 		s.logger.Println("使用嵌入式静态文件。")
@@ -331,36 +361,52 @@ func (s *ClipboardServer) setupRoutes() {
 		if err != nil {
 			s.logger.Fatalf("错误: 无法从 embed_static_fs 获取 'static' 子目录: %v", err)
 		}
-		mux.Handle(prefix+"/", http.StripPrefix(prefix, compressionMiddleware(http.FileServer(http.FS(fsys)))))
+		staticFS = fsys
 	} else {
 		s.logger.Println("警告: 未使用嵌入式静态文件，也未配置外部静态目录。将不提供前端服务。")
 	}
+	s.staticFS = staticFS
+	if staticFS != nil {
+		mux.Handle(prefix+"/", http.StripPrefix(prefix, compressionMiddleware(s.spaStaticHandler(staticFS, prefix))))
+	}
 
-	// HTTP 路由
-	mux.HandleFunc(prefix+"/server", s.handle_server)
+	// HTTP 路由（/server、/auth/*、/rooms、/revoke、/content 等无 authMiddleware 的路由补 CORS 头）
+	mux.HandleFunc(prefix+"/server", s.corsMiddleware(s.handle_server))
+	mux.HandleFunc(prefix+"/auth/token", s.corsMiddleware(s.handleAuthToken))
+	mux.HandleFunc(prefix+"/auth/token/refresh", s.corsMiddleware(s.handleAuthTokenRefresh))
 	mux.HandleFunc(prefix+"/push", s.handle_push)
-	mux.HandleFunc(prefix+"/rooms", s.handleRooms)
-	mux.HandleFunc(prefix+"/file/", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet {
-			s.handle_file(w, r)
-		} else {
-			s.authMiddleware(s.handle_file)(w, r)
-		}
-	})
+	mux.HandleFunc(prefix+"/rooms", s.corsMiddleware(s.handleRooms))
+	// /tasks：定时自动化的管理接口。鉴权在 handler 内按**房间凭据**分档
+	// （与 /share 同一套思路），不走 authMiddleware —— 后者只回答「能不能进这个房间」，
+	// 而 /tasks 还要区分「全局密码 = 管理员」这一档，以及房间的 automation 策略。
+	mux.HandleFunc(prefix+"/tasks", s.corsMiddleware(s.handleTasks))
+	mux.HandleFunc(prefix+"/tasks/", s.corsMiddleware(s.handleTaskItem))
+	// /automation：自动化管理页（服务端渲染的独立页面，不进 SPA 构建）。
+	mux.HandleFunc(prefix+"/automation", s.handleAutomationPage)
+	// /share 在 handler 内按目标资源所在房间鉴权（支持 body 中的 file uuid）
+	mux.HandleFunc(prefix+"/share", s.handle_share)
+	// /share/list 用和「在该房间签发分享」同一套鉴权（canAccessRoom），
+	// /share/visit 只需 token 本身 —— 它是未认证的分享页上报计数用的。
+	// 两条都注册在 /share 之后，ServeMux 按最长前缀匹配，不会互相抢。
+	mux.HandleFunc(prefix+"/share/list", s.corsMiddleware(s.handleShareList))
+	mux.HandleFunc(prefix+"/share/visit", s.corsMiddleware(s.handleShareVisit))
+	// /s/<token>：分享链接的**服务端落地页**，只为社交预览（OG）而存在，见 share_landing.go。
+	mux.HandleFunc(prefix+"/s/", s.handleShareLanding)
+	mux.HandleFunc(prefix+"/file/", s.authMiddleware(s.handle_file))
 	mux.HandleFunc(prefix+"/text", s.authMiddleware(s.handle_text))
 	mux.HandleFunc(prefix+"/upload", s.authMiddleware(s.handle_upload))
 	mux.HandleFunc(prefix+"/upload/chunk", s.authMiddleware(s.handle_upload))
 	mux.HandleFunc(prefix+"/upload/chunk/", s.authMiddleware(s.handle_chunk))
 	mux.HandleFunc(prefix+"/upload/finish/", s.authMiddleware(s.handle_finish))
-	mux.HandleFunc(prefix+"/revoke/", s.authMiddleware(s.handle_revoke))
-	mux.HandleFunc(prefix+"/revoke/all", s.authMiddleware(s.handleClearAll))
-	mux.HandleFunc(prefix+"/content/", s.authMiddleware(s.handleContent))
+	mux.HandleFunc(prefix+"/revoke/", s.corsMiddleware(s.handle_revoke))
+	mux.HandleFunc(prefix+"/revoke/all", s.corsMiddleware(s.handleClearAll))
+	mux.HandleFunc(prefix+"/content/", s.corsMiddleware(s.handleContent))
+	// `/content`（**没有**尾斜杠）是**历史分页**。Go 的 ServeMux 里 `prefix+"/content"`
+	// 只匹配精确路径，`/content/...` 走上面那条 —— 两条不冲突。
+	mux.HandleFunc(prefix+"/content", s.corsMiddleware(s.handleContentList))
 
 	s.httpServer = &http.Server{
-		Handler:      mux,
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  120 * time.Second,
+		Handler: mux,
 	}
 }
 
@@ -444,6 +490,8 @@ func (s *ClipboardServer) Start() error {
 	s.runMutex.Unlock()
 
 	go s.cleanExpiredFilesLoop()
+	// 定时任务调度器：进程内 ticker，扫到期任务并投递（见 scheduler.go）。
+	s.startAutomationScheduler()
 
 	// 为每个监听器创建一个单独的HTTP服务器并启动goroutine
 	errChan := make(chan error, len(listeners))
@@ -483,13 +531,10 @@ func (s *ClipboardServer) Start() error {
 	}
 
 	// 等待任何一个服务器出错或全部正常关闭
-	var err error
-	select {
-	case err = <-errChan:
-		s.logger.Printf("一个或多个 HTTP 服务器出错: %v", err)
-		// 尝试优雅关闭所有服务器
-		s.Stop()
-	}
+	err := <-errChan
+	s.logger.Printf("一个或多个 HTTP 服务器出错: %v", err)
+	// 尝试优雅关闭所有服务器
+	s.Stop()
 
 	s.runMutex.Lock()
 	s.isRunning = false
@@ -499,6 +544,10 @@ func (s *ClipboardServer) Start() error {
 }
 
 func (s *ClipboardServer) Stop() error {
+	// ⚠️ 必须在取 runMutex **之前**调：stopAutomationScheduler 自己也要拿这把锁，
+	// 在里面调会直接死锁 —— 而 Stop 是关闭路径，死锁意味着进程关不掉。
+	s.stopAutomationScheduler()
+
 	s.runMutex.Lock()
 	defer s.runMutex.Unlock()
 
@@ -518,6 +567,8 @@ func (s *ClipboardServer) Stop() error {
 		s.logger.Printf("HTTP 服务器关闭错误: %v", err)
 		return err
 	}
+	// 等在途的历史落盘写完再返回 —— 否则最后一次改动可能随进程一起丢掉。
+	s.WaitForHistoryWrites()
 	s.logger.Println("服务器已成功关闭。")
 	return nil
 }
@@ -528,11 +579,8 @@ func (s *ClipboardServer) cleanExpiredFilesLoop() {
 		s.logger.Println("文件过期时间设置为0或负数，不启动过期文件清理任务。")
 		return
 	}
-	// 清理间隔，默认5分钟
-	checkInterval := time.Duration(s.config.File.CleanupInterval) * time.Second
-	if checkInterval <= 0 {
-		checkInterval = 5 * time.Minute
-	}
+	// 清理间隔可以配置，例如 s.config.File.ExpireCheckInterval，默认为5分钟
+	checkInterval := 5 * time.Minute
 	s.logger.Printf("后台过期文件清理任务已启动，检查间隔: %v", checkInterval)
 	ticker := time.NewTicker(checkInterval)
 	defer ticker.Stop()
@@ -548,13 +596,15 @@ func (s *ClipboardServer) performCleanExpiredFiles() {
 	currentTime := time.Now().Unix()
 	var toRemove []string
 
-	s.runMutex.Lock()
+	// 注意：并发访问 s.uploadFileMap 需要加锁
+	// s.mapMutex.Lock() // 假设有一个用于保护 map 的锁
 	for uuid, fileInfo := range s.uploadFileMap {
-		if fileInfo.ExpireTime < currentTime {
+		// ExpireTime <= 0 表示永不过期（房间级 roomAuth.fileExpire=0）
+		if fileInfo.ExpireTime > 0 && fileInfo.ExpireTime < currentTime {
 			toRemove = append(toRemove, uuid)
 		}
 	}
-	s.runMutex.Unlock()
+	// s.mapMutex.Unlock()
 
 	if len(toRemove) > 0 {
 		s.logger.Printf("发现 %d 个过期文件需要移除。", len(toRemove))
@@ -562,15 +612,15 @@ func (s *ClipboardServer) performCleanExpiredFiles() {
 		for _, uuid := range toRemove {
 			filePath := filepath.Join(s.storageFolder, uuid)
 			if err := os.Remove(filePath); err != nil {
-				if !os.IsNotExist(err) {
+				if !os.IsNotExist(err) { // 如果文件不存在，则不是一个错误
 					s.logger.Printf("移除文件 %s 时出错: %v", filePath, err)
 				}
 			} else {
 				s.logger.Printf("已移除过期文件: %s (UUID: %s)", filePath, uuid)
 			}
-			s.runMutex.Lock()
-			delete(s.uploadFileMap, uuid)
-			s.runMutex.Unlock()
+			// s.mapMutex.Lock()
+			delete(s.uploadFileMap, uuid) // 从 map 中移除
+			// s.mapMutex.Unlock()
 			removedCount++
 		}
 		if removedCount > 0 {
@@ -693,171 +743,182 @@ func hash_murmur3(data []byte, seed uint32) uint32 {
 	return h.Sum32()
 }
 
-func (s *ClipboardServer) isAllowedOrigin(origin string, host string) bool {
-	// 1. 始终拒绝空来源攻击
-	if origin == "" {
-		return false
-	}
-
-	allowedOrigins := s.config.Server.CORSAllowedOrigins
-
-	// 2. 如果配置了白名单，严格按列表匹配
-	if len(allowedOrigins) > 0 {
-		for _, allowed := range allowedOrigins {
-			if allowed == "*" {
-				return true
-			}
-			if allowed == "null" && origin == "null" {
-				return true
-			}
-			if origin == allowed {
-				return true
-			}
-		}
-		return false
-	}
-
-	// 3. 未配置白名单时，只允许同源请求（安全默认）
-	// 解析 origin 的 host 部分与请求的 Host 比较
-	u, err := url.Parse(origin)
-	if err != nil {
-		return false
-	}
-	return u.Host == host
-}
-
 func (s *ClipboardServer) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		origin := r.Header.Get("Origin")
-
-		if origin != "" {
-			hasWildcard := false
-			for _, allowed := range s.config.Server.CORSAllowedOrigins {
-				if allowed == "*" {
-					hasWildcard = true
-					break
-				}
-			}
-
-			if s.isAllowedOrigin(origin, r.Host) {
-				if hasWildcard {
-					w.Header().Set("Access-Control-Allow-Origin", "*")
-				} else {
-					w.Header().Set("Access-Control-Allow-Origin", origin)
-					w.Header().Set("Access-Control-Allow-Credentials", "true")
-				}
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-				w.Header().Set("Access-Control-Max-Age", "86400")
-				if !hasWildcard {
-					w.Header().Set("Vary", "Origin")
-				}
-			} else {
-				http.Error(w, "Origin not allowed", http.StatusForbidden)
-				return
-			}
-		}
-
-		if r.Method == "OPTIONS" {
-			w.WriteHeader(http.StatusOK)
+		// ⚠️ 这一层**以前自己抄了一份** CORS（还是 `*`）—— 而它罩着的是
+		// `/text`、`/upload`、`/content/:id` 这些**主数据路径**。
+		// 也就是说 2026-09-26 那次收窄（只改了 `corsMiddleware`）漏掉了最要紧的一批端点。
+		// 现在四个地方共用 `corsPreflight` 一个实现，理由写在它的注释里。
+		if corsPreflight(w, r, corsMethodsAll, corsHeadersAll) {
 			return
 		}
 
-		// 快速路径：如果不需要认证，直接调用下一个处理函数
-		authNeeded := false
-		var expectedPassword string
-
-		// 处理所有可能的类型：string、bool、int、float64
-		switch auth := s.config.Server.Auth.(type) {
-		case string:
-			if auth != "" {
-				authNeeded = true
-				expectedPassword = auth
-			}
-		case bool:
-			// bool true 的情况已在 NewClipboardServer 中处理为随机密码
-			if auth {
-				authNeeded = true
-				// expectedPassword 应该已经在 NewClipboardServer 中设置
-				if authStr, ok := s.config.Server.Auth.(string); ok {
-					expectedPassword = authStr
-				}
-			}
-		case int:
-			authNeeded = true
-			expectedPassword = strconv.Itoa(auth)
-		case float64:
-			authNeeded = true
-			expectedPassword = strconv.FormatFloat(auth, 'f', 0, 64)
-		}
-
-		if !authNeeded {
+		room := s.inferRequestRoom(r)
+		requirement := s.resolveRoomAuth(room)
+		if !requirement.Required {
 			next.ServeHTTP(w, r)
 			return
 		}
 
-		// 获取认证令牌 - 先检查 Authorization 头，再检查查询参数
-		token := ""
+		token := extractAuthToken(r)
+		clientIP := get_remote_ip(r)
 
-		// 检查 Authorization 头
-		authHeader := r.Header.Get("Authorization")
-		if authHeader != "" {
-			parts := strings.Split(authHeader, " ")
-			if len(parts) == 2 && strings.ToLower(parts[0]) == "bearer" {
-				token = parts[1]
-			} else {
-				// 尝试将整个头部作为令牌（向后兼容）
-				token = authHeader
+		// 1) 房间密码（Authorization / ?auth=）—— 保持现有 API 兼容
+		if token != "" && s.tokenMatchesRoom(room, token) {
+			s.logger.Printf("认证成功: IP: %s, 路径: %s, 房间: %s", clientIP, r.URL.Path, requirement.Room)
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		// 2) 短期分享 token（?t=）—— 仅放行文件下载 GET，不影响上传/删除等写操作
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, s.config.Server.Prefix+"/file/") {
+			pathPart := strings.TrimPrefix(r.URL.Path, s.config.Server.Prefix+"/file/")
+			fileUUID := strings.SplitN(pathPart, "/", 2)[0]
+			if fileUUID != "" && s.canReadSharedFile(r, fileUUID, room) {
+				s.logger.Printf("分享令牌认证成功: IP: %s, 路径: %s, 房间: %s", clientIP, r.URL.Path, requirement.Room)
+				next.ServeHTTP(w, r)
+				return
 			}
 		}
 
-		// 如果头部没有令牌，尝试从查询参数获取
-		if token == "" {
-			token = r.URL.Query().Get("auth")
-		}
-
-		clientIP := get_remote_ip(r)
-
-		// 验证令牌
-		if token == "" {
-			s.logger.Printf("认证失败: 未提供令牌。来自 IP: %s, 路径: %s", clientIP, r.URL.Path)
-
-			// 返回结构化的 JSON 错误响应
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnauthorized)
-			json.NewEncoder(w).Encode(map[string]string{
-				"error":   "Unauthorized",
-				"message": "需要认证令牌",
-			})
+		if token == "" && extractShareToken(r) == "" {
+			s.logger.Printf("认证失败: 未提供令牌。来自 IP: %s, 路径: %s, 房间: %s", clientIP, r.URL.Path, requirement.Room)
+			writeError(w, http.StatusUnauthorized, "unauthorized", "Authentication required", "需要认证令牌")
 			return
 		}
 
-		if expectedPassword == "" {
-			s.logger.Printf("认证失败: 服务器认证配置错误。来自 IP: %s", clientIP)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusInternalServerError)
-			json.NewEncoder(w).Encode(map[string]string{
-				"error":   "ServerError",
-				"message": "服务器认证配置错误",
-			})
+		s.logger.Printf("认证失败: 无效令牌。来自 IP: %s, 路径: %s, 房间: %s", clientIP, r.URL.Path, requirement.Room)
+		writeError(w, http.StatusUnauthorized, "unauthorized_invalid_token", "Invalid auth token", "无效的认证令牌")
+	}
+}
+
+// CORS 的三份「白名单内容」—— 放行哪些方法 / 哪些头。
+// ⚠️ 只有一处定义，因为下面那个 `corsPreflight` 会被**四处**调用（见它的注释）。
+const (
+	corsMethodsAll  = "GET, POST, PUT, DELETE, OPTIONS"
+	corsMethodsRead = "GET, OPTIONS"
+	corsHeadersAll  = "Content-Type, Authorization, X-Room-Auth-Tokens"
+)
+
+// corsPreflight 统一处理 CORS 头与预检。**返回 true = 这是个预检，已经回完了。**
+//
+// ⚠️★ 为什么必须是**一个**实现：原来 CORS 在**四处**各手写了一份
+// （`corsMiddleware` / `authMiddleware` / `handleRooms` / `handle_share`）。
+// 2026-09-26 把 `Access-Control-Allow-Origin: *` 收窄时**只改了其中一处** ——
+// 于是 `/text`、`/upload`、`/content/:id`（走 `authMiddleware`）、`/rooms`、`/share`
+// **仍然**对任意来源放行，而那正是这次要修的洞本身。
+//
+// ⚠️★ 抄件漏了两份，而**没有任何测试能发现**：`cors_test.go` 里那些用例只看得见
+// `allowedCORSOrigin` 这个判定函数与 `corsMiddleware` —— 另外三处各测各的、各自都「对」。
+// 「一份规则、一个实现」是这里唯一能防住它的办法（规则抄三遍就等于没有规则）。
+func corsPreflight(w http.ResponseWriter, r *http.Request, methods, headers string) bool {
+	// ⚠️ `Vary` **无条件**加，不只在放行的那一支里加 ——
+	// 「响应随 `Origin` 变」这件事**在被拒时同样成立**：一份没有放行头的响应
+	// 照样会被 HTTP 缓存存下来，之后被喂给那个**本该放行**的来源（桌面端），
+	// 症状是「桌面端一条接口都调不通」而且看着随机（取决于谁先请求过）。
+	w.Header().Add("Vary", "Origin")
+
+	if allowed := allowedCORSOrigin(r.Header.Get("Origin")); allowed != "" {
+		w.Header().Set("Access-Control-Allow-Origin", allowed)
+		w.Header().Set("Access-Control-Allow-Methods", methods)
+		w.Header().Set("Access-Control-Allow-Headers", headers)
+	}
+
+	if r.Method == http.MethodOptions {
+		// ⚠️ 预检与实际请求**必须一致地**放行：来源不被放行时这里只回 200、不带放行头，
+		// 由浏览器自己去判定预检失败。别在这儿「先放行再说」。
+		w.WriteHeader(http.StatusOK)
+		return true
+	}
+	return false
+}
+
+// corsMiddleware 给「浏览器跨源读」加放行头，并处理 OPTIONS 预检。
+//
+// ⚠️★ **2026-09-26 收窄了**：原来看是 `Access-Control-Allow-Origin: *`，那在本机服务端上是
+// **一个真的洞**。这个服务端跑在用户自己的机器上（默认 127.0.0.1:9501），而房间默认**不需要密码**
+// —— `*` 意味着**用户访问的任意网站**都能这么干：
+//
+//	fetch('http://127.0.0.1:9501/content?room=default&format=json')   // ← 读得到
+//
+// 于是「随手点开的一个网页」就能把本机剪贴板历史整段读走，而用户什么都不会察觉。
+// （`*` 只在「带凭据模式」下被浏览器拒绝，而那个模式管的是 cookie / TLS 客户端证书；
+// 一个开放的房间压根不需要凭据，所以 `*` 拦不住它。）
+//
+// ⚠️ Rust 侧是同一份规则，实现在 `clip9/crates/server/src/cors.rs` —— **两边必须一致**，
+// 否则「Go 能用、Rust 被拦」这种只在跨源时出现的差异会非常难查。
+func (s *ClipboardServer) corsMiddleware(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if corsPreflight(w, r, corsMethodsAll, corsHeadersAll) {
 			return
 		}
-
-		if token != expectedPassword {
-			s.logger.Printf("认证失败: 无效令牌。来自 IP: %s, 路径: %s", clientIP, r.URL.Path)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnauthorized)
-			json.NewEncoder(w).Encode(map[string]string{
-				"error":   "Unauthorized",
-				"message": "无效的认证令牌",
-			})
-			return
-		}
-
-		// 认证成功
-		s.logger.Printf("认证成功: IP: %s, 路径: %s", clientIP, r.URL.Path)
 		next.ServeHTTP(w, r)
 	}
+}
+
+// allowedCORSOrigin 判断这个 Origin 能不能跨源读这个服务端：能就返回它（原样回写），
+// 不能就返回空串（调用方据此**一个放行头都不发**）。
+//
+// 放行三类，就这三类：
+//
+//   - `tauri://localhost`   —— **桌面客户端**。⚠️ 这个字符串是**实测**出来的：
+//     那版注释原来猜的是 `http://tauri.localhost`，而记录型代理抓到的实际值是前者。
+//   - `http(s)://localhost[:port]`  —— 本机开发（vite dev 是 http://localhost:5173）
+//   - `http(s)://127.0.0.1[:port]` —— 同上，只是写法不同
+//
+// ⚠️ **SPA 不需要 CORS** —— 它由这个服务端自己渲染（同源）。所以要支持「前端放别处、
+// 只调这个 API」，得加一个**配置项**，而不是把 `*` 放回来。
+//
+// ⚠️ `file://` 页面（用户拿个本地 HTML 当临时客户端）发的是 `Origin: null` —— **不放行**：
+// `null` 同样也是沙箱化 iframe / `data:` URL 的来源，放行它等于把上面那个洞换个写法。
+//
+// ⚠️ `[::1]`（IPv6 回环）**没放行**：只有页面本身跑在 `[::1]` 上时浏览器才发它，
+// 极少见。真要支持得单独加一条 —— 别写成「包含 127 就算过」那种模糊判断。
+func allowedCORSOrigin(origin string) string {
+	origin = strings.TrimSpace(origin)
+	if origin == "" {
+		return ""
+	}
+	if strings.EqualFold(origin, "tauri://localhost") {
+		return origin
+	}
+
+	var rest string
+	switch {
+	case strings.HasPrefix(origin, "http://"):
+		rest = origin[len("http://"):]
+	case strings.HasPrefix(origin, "https://"):
+		rest = origin[len("https://"):]
+	default:
+		return ""
+	}
+
+	// ⚠️ 严格形状：`Origin` 头按规范只有 `scheme://host[:port]`，
+	// 带路径 / 查询 / userinfo 的一律拒 —— 浏览器本来就只发严格形状，
+	// 宽容在这儿只会给出「看起来处理过、其实没有」的假象。
+	if strings.ContainsAny(rest, "/?#@") {
+		return ""
+	}
+
+	host, port := rest, ""
+	if i := strings.LastIndex(rest, ":"); i >= 0 {
+		host, port = rest[:i], rest[i+1:]
+		if port == "" {
+			return ""
+		}
+		for _, c := range port {
+			if c < '0' || c > '9' {
+				// `[::1]:5173` 会落到这儿（host 里残留 `[::`）—— 被拒是对的。
+				return ""
+			}
+		}
+	}
+
+	switch host {
+	case "localhost", "127.0.0.1":
+		return origin
+	}
+	return ""
 }
 
 // generateRandomString 生成指定长度的随机字符串
@@ -933,7 +994,7 @@ func (s *ClipboardServer) updateRoomDeviceCount(room string, deviceID string, co
 }
 
 // getRoomList 获取房间列表
-func (s *ClipboardServer) getRoomList() []RoomInfo {
+func (s *ClipboardServer) getRoomList(tokens []string) []RoomInfo {
 	if !s.config.Server.RoomList {
 		return []RoomInfo{}
 	}
@@ -998,6 +1059,19 @@ func (s *ClipboardServer) getRoomList() []RoomInfo {
 
 	var roomList []RoomInfo
 	for room := range allRooms {
+		accessible := s.canAccessRoom(room, "")
+		if !accessible {
+			for _, token := range tokens {
+				if s.canAccessRoom(room, token) {
+					accessible = true
+					break
+				}
+			}
+		}
+		if !accessible {
+			continue
+		}
+
 		// 显示时转换：default 显示为空字符串
 		displayRoom := room
 		if room == "default" {
@@ -1027,6 +1101,9 @@ func (s *ClipboardServer) getRoomList() []RoomInfo {
 			DeviceCount:  deviceCount,
 			LastActive:   lastActive,
 			IsActive:     deviceCount > 0,
+			// 用「实际需不需要密码」而不是「roomAuth 里有没有这一项」：
+			// 显式配了空密码的房间是**开放**的，报成受保护会让房间列表挂一把不存在的锁。
+			IsProtected: s.resolveRoomAuth(room).Required,
 		}
 
 		roomList = append(roomList, roomInfo)
@@ -1143,7 +1220,7 @@ func (s *ClipboardServer) cleanupEmptyRooms() {
 // 空字符串和"default"都转换为"default"，其他保持不变
 func normalizeRoomName(room string) string {
 	room = strings.TrimSpace(room)
-	if room == "" {
+	if room == "" || room == "default" {
 		return "default"
 	}
 	return room
