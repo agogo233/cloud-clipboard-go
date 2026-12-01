@@ -62,6 +62,8 @@ jobs:
           file: cloud-clip/Dockerfile
           context: .
           platforms: linux/amd64  #,linux/arm64 # 指定架构：x86_64 和 ARM64
+          build-args: |
+            VERSION=${{ env.VERSION }}
           push: true
           tags: |
             ghcr.io/${{ env.LOWER_NAME }}:beta
